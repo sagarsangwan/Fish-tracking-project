@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+pyenv/
+FISH_PHD_RESULTS/
+*.egg-info/
+build/
+dist/
+
+# Research inputs and generated analysis artifacts are intentionally not versioned.
+*.mp4
+*.avi
+*.mov
+*.mkv
+fish_stress_metrics.csv
+stress_assessment_report.json
+fish_behavior_dashboard.png
+fish_spatial_heatmap.png
+trac/
