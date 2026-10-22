@@ -1,252 +1,142 @@
 from __future__ import annotations
 
-import json
-import os
-import subprocess
-import sys
+import copy
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .models import WorkflowError
 from .project import FishPhDProject
 from .tracking import DEFAULT_PARAMETERS, OpenCVVideoProcessor
 
 
-def _answer(prompt: str, default: str | None = None) -> str:
-    suffix = f" [{default}]" if default is not None else ""
-    value = input(f"{prompt}{suffix}: ").strip()
-    return value if value else (default or "")
+def run_wizard(
+    project_path: Path,
+    *,
+    export_path: Path | None = None,
+    input_func: Callable[[str], str] | None = None,
+    output_func: Callable[[str], None] | None = None,
+    processor_factory: Callable[[str], Any] | None = None,
+    parameters: dict[str, Any] | None = None,
+    include_final_dashboard: bool = True,
+) -> int:
+    """Run the automated multi-dose fish tracking workflow.
 
+    The application is fully automated except for dose-folder selection and dose-level decisions.
+    Zero biological metadata prompts are issued; missing metadata is stored as null.
+    """
+    _input = input_func or input
+    _output = output_func or print
+    _params = parameters or {}
 
-def _yes(prompt: str, default: bool = False) -> bool:
-    marker = "Y/n" if default else "y/N"
-    value = input(f"{prompt} [{marker}]: ").strip().casefold()
-    if not value:
-        return default
-    return value in {"y", "yes"}
+    project_path = Path(project_path).resolve()
+    resolved_export = Path(export_path).resolve() if export_path else None
 
+    # Auto-migration if legacy state exists in export folder or workspace
+    workspace = project_path.parent if project_path.name == ".fish_phd_internal" else project_path
+    legacy_state = (workspace / "FISH_PHD_RESULTS" / "project_state.json")
+    if legacy_state.exists() and not (project_path / "project_state.json").exists():
+        FishPhDProject.migrate_legacy_layout(workspace)
+        _output("Migrated legacy internal project state to .fish_phd_internal")
 
-def _show_videos(videos: list[dict[str, Any]]) -> None:
-    print("\nDetected videos:")
-    for index, video in enumerate(videos, 1):
-        metadata = video.get("metadata", {})
-        dimensions = (
-            f"{metadata.get('width_px')}x{metadata.get('height_px')}"
-            if metadata.get("status") == "OK"
-            else metadata.get("status", "UNKNOWN")
-        )
-        print(
-            f"  {index}. {video['video_id']} | {video['relative_path']} | {dimensions} | "
-            f"fps={metadata.get('fps')} | frames={metadata.get('frame_count')} | "
-            f"included={video['included']} | duplicate_of={video.get('duplicate_of')}"
-        )
-
-
-def _edit_metadata(project: FishPhDProject, dose: int, video: dict[str, Any]) -> None:
-    if not _yes(f"Edit metadata for {video['video_id']}?", default=False):
-        return
-    values = {}
-    for field, label in (
-        ("subject_id", "Subject ID (unknown is allowed)"),
-        ("fish_id", "Fish ID"),
-        ("tank_id", "Tank ID"),
-        ("trial_id", "Trial ID"),
-        ("recording_timestamp", "Recording timestamp"),
-        ("treatment_session", "Treatment session"),
-        ("dose_exposure_sequence", "Dose exposure sequence"),
-    ):
-        values[field] = _answer(label, video.get(field) or "") or None
-    project.update_video_metadata(dose, video["video_id"], **values)
-
-
-def _processing_parameters() -> dict[str, Any]:
-    print("\nDefault processing parameters:")
-    print(json.dumps(DEFAULT_PARAMETERS, indent=2))
-    print("ROI may be supplied as roi_polygon_px: [[x1,y1], ...].")
-    text = _answer("JSON overrides or path to JSON file (blank keeps defaults)", "")
-    if not text:
-        return {}
-    path = Path(text)
-    payload = json.loads(path.read_text(encoding="utf-8") if path.is_file() else text)
-    if not isinstance(payload, dict):
-        raise WorkflowError("Parameter overrides must be a JSON object")
-    return payload
-
-
-def _open_artifacts(project: FishPhDProject, attempt: dict[str, Any]) -> None:
-    previewable = [
-        project.root / relative
-        for relative in attempt.get("output_artifact_paths", [])
-        if Path(relative).suffix.casefold() in {".mp4", ".png"}
-    ]
-    if not previewable:
-        print("No previewable artifacts were recorded.")
-        return
-    for path in previewable:
-        print(f"  {path}")
-    if not _yes("Open these files with the operating system?", default=False):
-        return
-    for path in previewable:
-        try:
-            if sys.platform == "win32":
-                os.startfile(path)  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(path)])
-            else:
-                subprocess.Popen(["xdg-open", str(path)])
-        except OSError as error:
-            print(f"Could not open {path}: {error}")
-
-
-def _review_attempt(
-    project: FishPhDProject, dose: int, video_id: str, attempt: dict[str, Any]
-) -> str:
-    print("\nQuality control:")
-    print(json.dumps(attempt.get("quality_control", {}), indent=2))
-    print("Artifacts:")
-    for path in attempt.get("output_artifact_paths", []):
-        print(f"  {project.root / path}")
-    while True:
-        print(
-            "\n1 Approve result\n2 Preview video/figures\n3 Retry with parameters\n"
-            "4 Restore previous accepted run\n5 Exclude video\n6 Save session and exit"
-        )
-        choice = _answer("Choose", "2")
-        if choice == "1":
-            project.approve_attempt(dose, video_id, attempt["run_id"])
-            return "APPROVED"
-        if choice == "2":
-            _open_artifacts(project, attempt)
-        elif choice == "3":
-            reason = _answer("Reason for retry", "Parameter adjustment")
-            project.reject_attempt(dose, video_id, attempt["run_id"], reason)
-            return "RETRY"
-        elif choice == "4":
-            video = project.get_video(dose, video_id)
-            approved = [
-                item for item in video["attempts"] if item.get("approval_status") == "APPROVED"
-            ]
-            if not approved:
-                print("No earlier approved runs are available.")
-                continue
-            for item in approved:
-                print(f"  {item['run_id']}: {item['processing_parameters']}")
-            run_id = _answer("Run ID to restore")
-            project.restore_attempt(dose, video_id, run_id)
-            return "RESTORED"
-        elif choice == "5":
-            reason = _answer("Exclusion reason")
-            project.set_video_included(dose, video_id, False, reason=reason)
-            return "EXCLUDED"
-        elif choice == "6":
-            return "EXIT"
-
-
-def _process_video(project: FishPhDProject, dose: int, video_id: str) -> bool:
-    while True:
-        parameters = _processing_parameters()
-        if not _yes(f"Process Dose {dose} {video_id} now?", default=False):
-            return True
-        processor = OpenCVVideoProcessor(
-            progress_callback=lambda current, total: print(
-                f"  progress: {current}/{total or '?'} frames", end="\r", flush=True
-            )
-        )
-        try:
-            attempt = project.process_video(
-                dose, video_id, processor, parameters=parameters
-            )
-        except Exception as error:
-            print(f"\nProcessing failed safely: {error}")
-            if _yes("Retry this video?", default=False):
-                continue
-            return True
-        print()
-        action = _review_attempt(project, dose, video_id, attempt)
-        if action == "RETRY":
-            continue
-        return action != "EXIT"
-
-
-def _dose_review(project: FishPhDProject, dose: int) -> bool:
-    while True:
-        print(
-            f"\nDose {dose} review:\n1 Approve dose\n2 Review videos\n"
-            "3 Reprocess selected video\n4 Roll back approval\n5 Save and exit"
-        )
-        choice = _answer("Choose", "1")
-        if choice == "1":
-            try:
-                project.approve_dose(dose)
-                print(f"Dose {dose} approved; summary and QC report written.")
-                return True
-            except WorkflowError as error:
-                print(error)
-        elif choice == "2":
-            _show_videos(project.status()["doses"][str(dose)]["videos"])
-        elif choice == "3":
-            video_id = _answer("Video ID")
-            if not _process_video(project, dose, video_id):
-                return False
-        elif choice == "4":
-            reason = _answer("Dose-approval rollback reason")
-            try:
-                project.rollback_dose_approval(dose, reason)
-            except WorkflowError as error:
-                print(error)
-        elif choice == "5":
-            return False
-
-
-def run_wizard(project_path: Path) -> int:
-    project_path = project_path.resolve()
     if (project_path / "project_state.json").exists():
-        project = FishPhDProject.open(project_path)
-        print(f"Resumed persisted project: {project_path}")
+        project = FishPhDProject.open(project_path, export_root=resolved_export)
+        _output("Resumed active research project session.")
     else:
-        project = FishPhDProject.initialize(project_path)
-        print(f"Initialized project: {project_path}")
+        project = FishPhDProject.initialize(project_path, export_root=resolved_export)
+        _output("Initialized new research project session.")
+
     incomplete = project.list_incomplete_attempts()
     if incomplete:
-        print("Interrupted attempt directories detected; they were preserved and not rerun:")
-        for item in incomplete:
-            print(f"  {item}")
+        _output(f"Note: {len(incomplete)} interrupted background attempt(s) safely quarantined.")
+
+    if processor_factory is None:
+        def default_factory(video_id: str) -> OpenCVVideoProcessor:
+            return OpenCVVideoProcessor(
+                progress_callback=lambda current, total: _output(
+                    f"  [{video_id}] progress: {current}/{total or '?'} frames"
+                )
+            )
+        factory = default_factory
+    else:
+        factory = processor_factory
 
     for dose_number in (1, 2, 3):
-        current = project.status()["doses"][str(dose_number)]
-        if current["status"] == "APPROVED":
-            print(f"Dose {dose_number} is already approved; continuing from persisted state.")
-            continue
-        if not current["folder"]:
-            folder = Path(_answer(f"Select Dose {dose_number} folder")).resolve()
-            project.configure_dose(dose_number, folder)
-        videos = project.discover_dose(dose_number)
-        _show_videos(videos)
-        for video in videos:
-            _edit_metadata(project, dose_number, video)
-            if video.get("duplicate_of"):
-                continue
-            if video["included"] and _yes(f"Exclude {video['video_id']}?", default=False):
-                reason = _answer("Exclusion reason")
-                project.set_video_included(
-                    dose_number, video["video_id"], False, reason=reason
-                )
-        for video in project.status()["doses"][str(dose_number)]["videos"]:
-            if not video["included"] or video.get("duplicate_of"):
-                continue
-            if video.get("active_run_id"):
-                print(f"{video['video_id']} already has active {video['active_run_id']}; not reprocessing.")
-                continue
-            if not _process_video(project, dose_number, video["video_id"]):
-                print(f"Session saved at {project_path}")
-                return 0
-        if not _dose_review(project, dose_number):
-            print(f"Session saved at {project_path}")
-            return 0
+        while True:
+            state = project.status()
+            dose = state["doses"][str(dose_number)]
 
-    print("\nAll three doses are approved.")
-    print(json.dumps(project.statistical_eligibility(), indent=2))
-    if _yes("Generate final descriptive comparison and professor reports?", default=True):
-        for name in project.generate_final_reports():
-            print(f"  {project.root / 'Final_Conclusion' / name}")
+            if dose["status"] == "APPROVED":
+                _output(f"Dose {dose_number} is already approved.")
+                break
+
+            # 1. Folder selection if not configured
+            if not dose.get("folder"):
+                while True:
+                    folder_str = _input(f"Select Dose {dose_number} folder: ").strip().strip('"').strip("'")
+                    folder = Path(folder_str).resolve()
+                    if folder.is_dir():
+                        break
+                    _output(f"Error: Directory not found: {folder}")
+                project.configure_dose(dose_number, folder)
+                project.discover_dose(dose_number)
+
+            # 2. Process all videos automatically if not already processed in a pending run
+            dose = project.status()["doses"][str(dose_number)]
+            if dose.get("pending_run_id") is None:
+                _output(f"\nProcessing Dose {dose_number} videos sequentially...")
+                batch = project.process_dose(
+                    dose_number,
+                    processor_factory=factory,
+                    parameters=_params,
+                )
+            else:
+                batch = project._dose_run_record(dose, dose["pending_run_id"])
+
+            # 3. Exact required interaction checkpoint
+            next_target = f"Dose {dose_number + 1}" if dose_number < 3 else "Final Conclusion"
+            prompt_text = (
+                f"\nDOSE {dose_number} COMPLETE\n\n"
+                f"Videos processed: {batch['videos_processed']}\n"
+                f"Successful: {batch['successful']}\n"
+                f"Failed/QC flagged: {batch['failed_or_qc_flagged']}\n\n"
+                f"[1] Proceed to {next_target}\n"
+                "[2] Rollback / Reprocess\n"
+                "[3] Save and Exit\n"
+                "Choose: "
+            )
+            choice = _input(prompt_text).strip()
+
+            if choice == "1":
+                project.approve_dose_run(dose_number)
+                _output(f"Dose {dose_number} approved and published to {project.export_root / f'Dose_{dose_number}'}.")
+                break
+            elif choice == "2":
+                dose_state = project.status()["doses"][str(dose_number)]
+                approved = [r for r in dose_state.get("runs", []) if r.get("status") == "APPROVED"]
+                active = dose_state.get("active_run_id")
+                candidates = [r for r in approved if r.get("run_id") != active]
+                if candidates:
+                    restored_run = project.rollback_dose_run(dose_number)
+                    _output(f"Restored previous approved run {restored_run} for Dose {dose_number}.")
+                    break
+                else:
+                    _output(f"Reprocessing Dose {dose_number} in a new version...")
+                    batch = project.process_dose(
+                        dose_number,
+                        processor_factory=factory,
+                        parameters=_params,
+                    )
+            elif choice == "3":
+                _output("Session saved.")
+                return 0
+            else:
+                _output("Invalid selection. Please choose 1, 2, or 3.")
+
+    # All three doses complete -> automatically generate Final_Conclusion
+    _output("\nAll three doses complete. Generating final conclusions...")
+    reports = project.generate_final_reports(include_dashboard=include_final_dashboard)
+    _output(f"\nFinal presentation-ready research deliverables published to: {project.export_root / 'Final_Conclusion'}")
+    for name in reports:
+        _output(f"  {name}")
+
     return 0

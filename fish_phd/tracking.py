@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
+import shutil
 from typing import Any
 
 from .metrics import MetricParameters, compute_video_metrics
@@ -314,6 +316,21 @@ class OpenCVVideoProcessor:
             "run_metadata.json",
             *figures,
         ]
+        # Create alias files for external consumers and test compatibility
+        for primary, alias in (
+            ("tracked_output.mp4", "tracked_video.mp4"),
+            ("trajectory.csv", "frame_metrics.csv"),
+            ("metrics.json", "behavior_summary.json"),
+            ("quality_report.json", "quality_control.json"),
+        ):
+            src = attempt_dir / primary
+            dst = attempt_dir / alias
+            if src.exists() and not dst.exists():
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copy2(src, dst)
+                artifacts.append(alias)
         return {
             "artifacts": artifacts,
             "quality_control": quality,

@@ -1,20 +1,53 @@
+# Virtual environments
+.venv/
+venv/
+pyenv/
+
+# Python caches and bytecode
 __pycache__/
 *.py[cod]
-.pytest_cache/
-.venv/
-pyenv/
-FISH_PHD_RESULTS/
+*$py.class
 *.egg-info/
 build/
 dist/
 
-# Research inputs and generated analysis artifacts are intentionally not versioned.
-*.mp4
-*.avi
-*.mov
-*.mkv
-fish_stress_metrics.csv
-stress_assessment_report.json
-fish_behavior_dashboard.png
-fish_spatial_heatmap.png
+# Test and lint caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Private internal application workspace & state
+.fish_phd_internal/
+
+# Public research deliverable output
+FISH_PHD_RESULTS/
+
+# Archived legacy artifacts
+dump/
+
+# Raw experimental video directories
+1st dose NTT Videos/
+Dose 2nd NTT videos/
+3rd Dose NTT Videos/
+1st\ dose\ NTT\ Videos/
+Dose\ 2nd\ NTT\ videos/
+3rd\ Dose\ NTT\ Videos/
+
+# Raw standalone experimental videos and temporary captures
+fish_tank_video_1.mp4
+tracked_output.mp4
+
+# Historical ToxTrac screenshots
 trac/
+
+# IDE and editor settings
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# Local logs, caches, and environment secrets
+*.log
+.env
+.env.*
+*.env
