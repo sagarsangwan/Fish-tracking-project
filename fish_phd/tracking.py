@@ -21,6 +21,7 @@ DEFAULT_PARAMETERS: dict[str, Any] = {
     "warmup_frames": 60,
     "zone_divider_fraction": 0.5,
     "zone_divider_y_px": None,
+    "dividing_line_px": None,
     "roi_polygon_px": None,
     "low_speed_threshold": 15.0,
     "high_speed_threshold": 100.0,
@@ -157,11 +158,18 @@ class OpenCVVideoProcessor:
                         if moments["m00"]:
                             x = float(moments["m10"] / moments["m00"])
                             y = float(moments["m01"] / moments["m00"])
+                            div_line = resolved.get("dividing_line_px")
+                            if div_line and len(div_line) == 2:
+                                (lx, ly), (rx, ry) = div_line[0], div_line[1]
+                                div_y = ly + (x - lx) * (ry - ly) / (rx - lx) if abs(rx - lx) > 1e-4 else (ly + ry) / 2.0
+                                zone = "Top" if y < div_y else "Bottom"
+                            else:
+                                zone = "Top" if y < divider_y else "Bottom"
                             row.update(
                                 {
                                     "x": x,
                                     "y": y,
-                                    "zone": "Top" if y < divider_y else "Bottom",
+                                    "zone": zone,
                                     "contour_area_px": float(cv2.contourArea(contour)),
                                     "detection_status": "DETECTED",
                                 }
@@ -185,7 +193,11 @@ class OpenCVVideoProcessor:
                 else:
                     previous_valid = None
 
-                cv2.line(frame, (0, divider_y), (width, divider_y), (0, 255, 255), 2)
+                div_line = resolved.get("dividing_line_px")
+                if div_line and len(div_line) == 2:
+                    cv2.line(frame, tuple(div_line[0]), tuple(div_line[1]), (0, 255, 255), 2)
+                else:
+                    cv2.line(frame, (0, divider_y), (width, divider_y), (0, 255, 255), 2)
                 if roi_polygon is not None:
                     cv2.polylines(frame, [roi_polygon], True, (255, 255, 0), 2)
                 for index in range(1, len(trail)):
@@ -373,3 +385,11 @@ class OpenCVVideoProcessor:
             or any(not isinstance(point, list) or len(point) != 2 for point in polygon)
         ):
             raise ValueError("roi_polygon_px must contain at least three [x, y] points")
+        div_line = parameters.get("dividing_line_px")
+        if div_line is not None and (
+            not isinstance(div_line, list)
+            or len(div_line) != 2
+            or any(not isinstance(point, list) or len(point) != 2 for point in div_line)
+        ):
+            raise ValueError("dividing_line_px must contain two [x, y] points")
+
