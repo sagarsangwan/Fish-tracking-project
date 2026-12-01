@@ -11,7 +11,17 @@ from .storage import write_csv_atomic, write_json_atomic
 from .visualization import generate_video_figures
 
 
+ANALYSIS_MODE_PRE_CROPPED = "PRE_CROPPED_VIDEO"
+ANALYSIS_MODE_LEGACY_CALIBRATED = "LEGACY_CALIBRATED"
+SUPPORTED_ANALYSIS_MODES = {
+    ANALYSIS_MODE_PRE_CROPPED,
+    ANALYSIS_MODE_LEGACY_CALIBRATED,
+    "CALIBRATED",
+}
+
+
 DEFAULT_PARAMETERS: dict[str, Any] = {
+    "analysis_mode": ANALYSIS_MODE_PRE_CROPPED,
     "background_history": 500,
     "background_variance_threshold": 50.0,
     "detect_shadows": False,
@@ -29,11 +39,27 @@ DEFAULT_PARAMETERS: dict[str, Any] = {
     "exploration_grid_size": 10,
     "calibration_pixels_per_unit": None,
     "calibration_unit": "cm",
-    "latency_target_zone": "Top",
+    "latency_target_zone": "TOP",
     "minimum_detection_coverage": 0.90,
     "implausible_speed_threshold": 5000.0,
+    "max_centroid_jump_fraction": 0.40,
+    "max_multi_candidate_rate": 0.25,
+    "max_frames": None,
     "trail_seconds": 2.0,
 }
+
+
+def resolve_analysis_mode(parameters: dict[str, Any]) -> str:
+    """Resolve the active analysis mode while preserving legacy calibration callers."""
+    explicit_mode = parameters.get("analysis_mode")
+    if explicit_mode is None:
+        if parameters.get("roi_polygon_px") is not None or parameters.get("dividing_line_px") is not None:
+            return ANALYSIS_MODE_LEGACY_CALIBRATED
+        return ANALYSIS_MODE_PRE_CROPPED
+    mode = str(explicit_mode)
+    if mode not in SUPPORTED_ANALYSIS_MODES:
+        raise ValueError(f"Unsupported analysis_mode: {mode}")
+    return mode
 
 
 class OpenCVVideoProcessor:
@@ -48,7 +74,22 @@ class OpenCVVideoProcessor:
         import cv2
         import numpy as np
 
-        resolved = {**DEFAULT_PARAMETERS, **parameters}
+        analysis_mode = resolve_analysis_mode(parameters)
+        is_pre_cropped = analysis_mode == ANALYSIS_MODE_PRE_CROPPED
+        resolved = {**DEFAULT_PARAMETERS, **parameters, "analysis_mode": analysis_mode}
+        if is_pre_cropped:
+            # Never load or apply prior tank polygons, perspective dividers, or full-frame ROI coordinates.
+            resolved["roi_polygon_px"] = None
+            resolved["dividing_line_px"] = None
+            resolved["zone_divider_y_px"] = None
+            resolved["zone_divider_fraction"] = 0.5
+            resolved["calibration_status"] = "BYPASSED_PRE_CROPPED_VIDEO"
+            resolved.pop("calibration_confidence", None)
+            resolved.pop("calibration_qc_findings", None)
+            if "latency_target_zone" not in parameters:
+                resolved["latency_target_zone"] = "TOP"
+        elif "latency_target_zone" not in parameters:
+            resolved["latency_target_zone"] = "Top"
         self._validate_parameters(resolved)
         capture = cv2.VideoCapture(str(input_path))
         if not capture.isOpened():
@@ -76,21 +117,33 @@ class OpenCVVideoProcessor:
         )
         kernel_size = int(resolved["morphology_kernel_size"])
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
-        divider_y = (
-            int(resolved["zone_divider_y_px"])
-            if resolved["zone_divider_y_px"] is not None
-            else int(height * float(resolved["zone_divider_fraction"]))
-        )
+        if is_pre_cropped:
+            divider_y = height // 2
+            roi_mask = None
+            roi_polygon = None
+        else:
+            divider_y = (
+                int(resolved["zone_divider_y_px"])
+                if resolved["zone_divider_y_px"] is not None
+                else int(height * float(resolved["zone_divider_fraction"]))
+            )
+            roi_mask = None
+            roi_polygon = None
+            if resolved["roi_polygon_px"]:
+                roi_polygon = np.asarray(resolved["roi_polygon_px"], dtype=np.int32)
+                roi_mask = np.zeros((height, width), dtype=np.uint8)
+                cv2.fillPoly(roi_mask, [roi_polygon], 255)
         if not 0 < divider_y < height:
             capture.release()
             writer.release()
             raise ValueError("Configured zone divider must fall inside the video frame")
-        roi_mask = None
-        roi_polygon = None
-        if resolved["roi_polygon_px"]:
-            roi_polygon = np.asarray(resolved["roi_polygon_px"], dtype=np.int32)
-            roi_mask = np.zeros((height, width), dtype=np.uint8)
-            cv2.fillPoly(roi_mask, [roi_polygon], 255)
+
+        max_frames_limit = int(resolved["max_frames"]) if resolved.get("max_frames") is not None else None
+        effective_expected = (
+            min(expected_frames, max_frames_limit)
+            if (max_frames_limit is not None and expected_frames)
+            else expected_frames
+        )
 
         records: list[dict[str, Any]] = []
         trail: list[tuple[int, int]] = []
@@ -100,6 +153,8 @@ class OpenCVVideoProcessor:
         frame_number = 0
         try:
             while True:
+                if max_frames_limit is not None and frame_number >= max_frames_limit:
+                    break
                 ok, frame = capture.read()
                 if not ok:
                     break
@@ -136,7 +191,7 @@ class OpenCVVideoProcessor:
                     "timestamp_source": timestamp_source,
                     "x": None,
                     "y": None,
-                    "zone": None,
+                    "zone": "UNKNOWN" if is_pre_cropped else None,
                     "speed": None,
                     "contour_area_px": None,
                     "candidate_count": 0,
@@ -158,13 +213,16 @@ class OpenCVVideoProcessor:
                         if moments["m00"]:
                             x = float(moments["m10"] / moments["m00"])
                             y = float(moments["m01"] / moments["m00"])
-                            div_line = resolved.get("dividing_line_px")
-                            if div_line and len(div_line) == 2:
-                                (lx, ly), (rx, ry) = div_line[0], div_line[1]
-                                div_y = ly + (x - lx) * (ry - ly) / (rx - lx) if abs(rx - lx) > 1e-4 else (ly + ry) / 2.0
-                                zone = "Top" if y < div_y else "Bottom"
+                            if is_pre_cropped:
+                                zone = "TOP" if y < divider_y else "BOTTOM"
                             else:
-                                zone = "Top" if y < divider_y else "Bottom"
+                                div_line = resolved.get("dividing_line_px")
+                                if div_line and len(div_line) == 2:
+                                    (lx, ly), (rx, ry) = div_line[0], div_line[1]
+                                    div_y = ly + (x - lx) * (ry - ly) / (rx - lx) if abs(rx - lx) > 1e-4 else (ly + ry) / 2.0
+                                    zone = "Top" if y < div_y else "Bottom"
+                                else:
+                                    zone = "Top" if y < divider_y else "Bottom"
                             row.update(
                                 {
                                     "x": x,
@@ -193,13 +251,46 @@ class OpenCVVideoProcessor:
                 else:
                     previous_valid = None
 
-                div_line = resolved.get("dividing_line_px")
-                if div_line and len(div_line) == 2:
-                    cv2.line(frame, tuple(div_line[0]), tuple(div_line[1]), (0, 255, 255), 2)
+                if is_pre_cropped:
+                    cv2.line(
+                        frame,
+                        (0, divider_y),
+                        (width - 1, divider_y),
+                        (0, 255, 0),
+                        2,
+                    )
+                    label_scale = 0.55 if width >= 400 else max(0.3, width / 720.0)
+                    label_thickness = 1 if width < 400 else 2
+                    top_label_y = max(18, divider_y - 10)
+                    bottom_label_y = min(height - 8, divider_y + 22)
+                    cv2.putText(
+                        frame,
+                        "TOP ZONE",
+                        (10, top_label_y),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        label_scale,
+                        (0, 255, 0),
+                        label_thickness,
+                    )
+                    cv2.putText(
+                        frame,
+                        "BOTTOM ZONE",
+                        (10, bottom_label_y),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        label_scale,
+                        (0, 255, 0),
+                        label_thickness,
+                    )
                 else:
-                    cv2.line(frame, (0, divider_y), (width, divider_y), (0, 255, 255), 2)
-                if roi_polygon is not None:
-                    cv2.polylines(frame, [roi_polygon], True, (255, 255, 0), 2)
+                    div_line = resolved.get("dividing_line_px")
+                    if div_line and len(div_line) == 2:
+                        cv2.line(frame, tuple(div_line[0]), tuple(div_line[1]), (0, 255, 255), 2)
+                    else:
+                        cv2.line(frame, (0, divider_y), (width, divider_y), (0, 255, 255), 2)
+                    if roi_polygon is not None:
+                        cv2.polylines(frame, [roi_polygon], True, (255, 255, 0), 2)
+
+                # Draw trajectory trail and fish centroid last so overlays never obscure the fish.
                 for index in range(1, len(trail)):
                     cv2.line(frame, trail[index - 1], trail[index], (0, 0, 255), 2)
                 if row["x"] is not None:
@@ -209,15 +300,15 @@ class OpenCVVideoProcessor:
                     row["detection_status"],
                     (15, 30),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.65,
+                    0.55 if width < 400 else 0.65,
                     (255, 255, 255),
-                    2,
+                    1 if width < 400 else 2,
                 )
                 writer.write(frame)
                 records.append(row)
-                progress_step = max(1, expected_frames // 100) if expected_frames else 100
+                progress_step = max(1, effective_expected // 100) if effective_expected else 100
                 if self._progress_callback and frame_number % progress_step == 0:
-                    self._progress_callback(frame_number, expected_frames)
+                    self._progress_callback(frame_number, effective_expected)
         finally:
             capture.release()
             writer.release()
@@ -239,6 +330,7 @@ class OpenCVVideoProcessor:
             frame_height=height,
             parameters=metric_parameters,
             context_parameters={
+                "analysis_mode": analysis_mode,
                 "zone_divider_y_px": divider_y,
                 "roi_polygon_px": resolved["roi_polygon_px"],
                 "warmup_frames_excluded": int(resolved["warmup_frames"]),
@@ -251,6 +343,29 @@ class OpenCVVideoProcessor:
             and float(row["speed"]) > float(resolved["implausible_speed_threshold"])
             for row in scored_records
         )
+        max_jump_px = float(resolved["max_centroid_jump_fraction"]) * math.hypot(width, height)
+        sudden_jumps = 0
+        prev_scored: dict[str, Any] | None = None
+        for row in scored_records:
+            if row.get("x") is not None and row.get("y") is not None:
+                if prev_scored is not None and int(row["frame"]) == int(prev_scored["frame"]) + 1:
+                    dist = math.hypot(
+                        float(row["x"]) - float(prev_scored["x"]),
+                        float(row["y"]) - float(prev_scored["y"]),
+                    )
+                    if dist > max_jump_px:
+                        sudden_jumps += 1
+                prev_scored = row
+            else:
+                prev_scored = None
+        multi_candidate_frames = sum(
+            1 for row in scored_records if int(row.get("candidate_count") or 0) > 1
+        )
+        multi_candidate_rate = (
+            multi_candidate_frames / len(scored_records) if scored_records else 0.0
+        )
+        invalid_intervals = int(metrics["invalid_tracking_interval_count"]["value"])
+
         findings: list[str] = []
         if coverage < float(resolved["minimum_detection_coverage"]):
             findings.append(
@@ -259,18 +374,37 @@ class OpenCVVideoProcessor:
             )
         if implausible:
             findings.append(f"{implausible} adjacent intervals exceeded the implausible-speed threshold.")
-        if expected_frames and expected_frames != frame_number:
+        if sudden_jumps:
             findings.append(
-                f"Decoded frame count {frame_number} differs from header count {expected_frames}."
+                f"{sudden_jumps} adjacent frames had sudden centroid jumps exceeding {max_jump_px:.1f} px."
+            )
+        if multi_candidate_rate > float(resolved["max_multi_candidate_rate"]):
+            findings.append(
+                f"Multiple competing contours detected in {multi_candidate_frames}/{len(scored_records)} "
+                f"frames ({multi_candidate_rate:.1%}), indicating potential false contours or noise."
+            )
+        if len(scored_records) >= 100 and invalid_intervals > max(10, int(0.05 * len(scored_records))):
+            findings.append(
+                f"Trajectory fragmented across {invalid_intervals} missing-detection gap intervals."
+            )
+        if effective_expected and effective_expected != frame_number:
+            findings.append(
+                f"Decoded frame count {frame_number} differs from expected count {effective_expected}."
             )
         qc_status = "PASS" if not findings else "REVIEW"
         quality = {
             "status": qc_status,
+            "analysis_mode": analysis_mode,
+            "zone_divider_y_px": divider_y,
             "findings": findings,
             "detection_coverage": coverage,
-            "invalid_tracking_interval_count": metrics["invalid_tracking_interval_count"]["value"],
+            "invalid_tracking_interval_count": invalid_intervals,
             "implausible_speed_interval_count": implausible,
+            "sudden_jump_interval_count": sudden_jumps,
+            "multi_candidate_frame_count": multi_candidate_frames,
+            "multi_candidate_rate": round(multi_candidate_rate, 6),
             "warmup_frames_excluded": int(resolved["warmup_frames"]),
+            "zone_divider_note": "The half-height divider is a geometric rule, not evidence that the fish was correctly detected.",
         }
 
         csv_records = []
@@ -298,6 +432,8 @@ class OpenCVVideoProcessor:
         write_json_atomic(attempt_dir / "quality_report.json", quality)
         metadata = {
             "input_path": str(input_path.resolve()),
+            "analysis_mode": analysis_mode,
+            "zone_divider_y_px": divider_y,
             "fps": fps,
             "frame_width_px": width,
             "frame_height_px": height,
@@ -319,6 +455,7 @@ class OpenCVVideoProcessor:
             frame_width=width,
             frame_height=height,
             divider_y=divider_y,
+            analysis_mode=analysis_mode,
         )
         artifacts = [
             "tracked_output.mp4",
@@ -378,6 +515,9 @@ class OpenCVVideoProcessor:
         calibration = parameters.get("calibration_pixels_per_unit")
         if calibration is not None and float(calibration) <= 0:
             raise ValueError("calibration_pixels_per_unit must be positive")
+        max_frames = parameters.get("max_frames")
+        if max_frames is not None and int(max_frames) <= 0:
+            raise ValueError("max_frames must be positive when provided")
         polygon = parameters.get("roi_polygon_px")
         if polygon is not None and (
             not isinstance(polygon, list)

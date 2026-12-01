@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,46 @@ SUPPORTED_VIDEO_EXTENSIONS = {
     ".mpeg",
     ".mpg",
     ".wmv",
+}
+
+CROPPED_HINT_TOKENS = {
+    "crop",
+    "cropped",
+    "edited",
+    "edit",
+    "trimmed",
+    "trim",
+    "tank_only",
+    "tankonly",
+    "cut",
+    "clipped",
+}
+
+DOSE_DEFAULT_FOLDERS = {
+    1: "1st dose NTT Videos",
+    2: "Dose 2nd NTT videos",
+    3: "3rd Dose NTT Videos",
+}
+
+DOSE_FOLDER_KEYWORDS = {
+    1: ("dose 1", "dose_1", "dose1", "1st dose", "1st_dose", "first dose"),
+    2: ("dose 2", "dose_2", "dose2", "2nd dose", "2nd_dose", "dose 2nd", "second dose"),
+    3: ("dose 3", "dose_3", "dose3", "3rd dose", "3rd_dose", "dose 3rd", "third dose"),
+}
+
+IGNORED_WORKSPACE_DIRS = {
+    ".fish_phd_internal",
+    ".git",
+    ".venv",
+    "__pycache__",
+    "docs",
+    "dump",
+    "fish_phd",
+    "fish_phd.egg-info",
+    "fish_phd_results",
+    "pyenv",
+    "tests",
+    "trac",
 }
 
 
@@ -30,10 +71,110 @@ def discover_video_paths(folder: Path) -> list[Path]:
         (
             path
             for path in folder.rglob("*")
-            if path.is_file() and path.suffix.casefold() in SUPPORTED_VIDEO_EXTENSIONS
+            if path.is_file()
+            and path.suffix.casefold() in SUPPORTED_VIDEO_EXTENSIONS
+            and not any(part.startswith(".") for part in path.relative_to(folder).parts)
         ),
         key=lambda path: path.relative_to(folder).as_posix().casefold(),
     )
+
+
+def _has_cropped_hint(path: Path, root: Path | None = None) -> bool:
+    rel = path.relative_to(root) if root is not None else path
+    tokens = set(re.split(r"[^a-z0-9]+", rel.as_posix().casefold()))
+    return bool(tokens & CROPPED_HINT_TOKENS)
+
+
+def select_preferred_video_paths(
+    folder: Path,
+    *,
+    prefer_cropped: bool = True,
+    known_legacy_fingerprints: set[str] | None = None,
+) -> list[Path]:
+    """Return video paths for a dose folder, preferring cropped/edited videos over originals.
+
+    Never modifies or deletes any files. If both original and cropped/edited versions
+    coexist inside the folder, returns only the edited subset and avoids duplicates.
+    """
+    all_paths = discover_video_paths(folder)
+    if not prefer_cropped or len(all_paths) <= 1:
+        return all_paths
+
+    # 1. Explicit cropped/edited filename or subfolder indicators
+    cropped_tagged = [p for p in all_paths if _has_cropped_hint(p, folder)]
+    if cropped_tagged and len(cropped_tagged) < len(all_paths):
+        return cropped_tagged
+
+    # 2. Known legacy original SHA-256 fingerprints alongside new files
+    if known_legacy_fingerprints:
+        non_legacy = [
+            p for p in all_paths if fingerprint_file(p) not in known_legacy_fingerprints
+        ]
+        if non_legacy and len(non_legacy) < len(all_paths):
+            return non_legacy
+
+    # 3. Dimension-based fallback if uncropped portrait full-frame (e.g. 720x1280 / 1080x1920)
+    #    coexists with cropped videos in the same directory.
+    metas = [(p, read_video_metadata(p)) for p in all_paths]
+    portrait_originals: list[Path] = []
+    cropped_candidates: list[Path] = []
+    for path, meta in metas:
+        if meta.get("status") != "OK":
+            continue
+        w = int(meta.get("width_px") or 0)
+        h = int(meta.get("height_px") or 0)
+        if (w, h) in {(720, 1280), (1080, 1920)}:
+            portrait_originals.append(path)
+        elif w > 0 and h > 0:
+            cropped_candidates.append(path)
+    if portrait_originals and cropped_candidates:
+        return cropped_candidates
+
+    return all_paths
+
+
+def discover_dose_folder(
+    workspace: Path,
+    dose_number: int,
+    *,
+    prefer_cropped: bool = True,
+) -> Path:
+    """Discover the best matching dose folder within a workspace."""
+    workspace = workspace.resolve()
+    keywords = DOSE_FOLDER_KEYWORDS[dose_number]
+    candidates: list[tuple[int, Path]] = []
+    for entry in workspace.rglob("*"):
+        if not entry.is_dir():
+            continue
+        rel_parts = [part.casefold() for part in entry.relative_to(workspace).parts]
+        if any(part in IGNORED_WORKSPACE_DIRS for part in rel_parts):
+            continue
+        rel_str = " ".join(rel_parts)
+        if not any(kw in rel_str for kw in keywords):
+            continue
+        videos = discover_video_paths(entry)
+        if not videos:
+            continue
+        score = 0
+        if prefer_cropped and _has_cropped_hint(entry, workspace):
+            score += 100
+        # Prefer direct dose folder or direct cropped child over deeply nested paths
+        score -= len(rel_parts)
+        candidates.append((score, entry))
+
+    if candidates:
+        candidates.sort(key=lambda item: (-item[0], item[1].as_posix().casefold()))
+        chosen = candidates[0][1]
+        if prefer_cropped:
+            for sub in sorted(chosen.iterdir(), key=lambda p: p.name.casefold()):
+                if sub.is_dir() and _has_cropped_hint(sub, chosen) and discover_video_paths(sub):
+                    return sub
+        return chosen
+
+    default_path = workspace / DOSE_DEFAULT_FOLDERS[dose_number]
+    if default_path.is_dir():
+        return default_path
+    raise FileNotFoundError(f"Could not discover folder for Dose {dose_number} in {workspace}")
 
 
 def _has_recognized_container_header(path: Path) -> bool:

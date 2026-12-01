@@ -79,6 +79,11 @@ def write_video_report(
     frames = metadata.get("frame_count") or 0
     w = metadata.get("width_px") or "Unknown"
     h = metadata.get("height_px") or "Unknown"
+    params = attempt.get("processing_parameters", {})
+    analysis_mode = qc.get("analysis_mode") or params.get("analysis_mode") or "LEGACY_CALIBRATED"
+    divider_y = qc.get("zone_divider_y_px")
+    if divider_y is None and isinstance(h, int) and analysis_mode == "PRE_CROPPED_VIDEO":
+        divider_y = h // 2
 
     lines = [
         f"# Video Behavioral Analysis Report: {video.get('video_id', 'Unknown')}",
@@ -87,6 +92,8 @@ def write_video_report(
         f"- **Video ID:** {video.get('video_id')}",
         f"- **Original File:** `{video.get('relative_path')}`",
         f"- **Source Full Path:** `{video.get('source_path')}`",
+        f"- **Analysis Mode:** `{analysis_mode}`",
+        f"- **Zone Divider Y:** {divider_y if divider_y is not None else 'Custom / Calibrated'} px",
         f"- **Resolution:** {w} x {h} px",
         f"- **Frame Rate:** {fps:.3f} fps",
         f"- **Decoded Frame Count:** {frames} frames",
@@ -102,6 +109,8 @@ def write_video_report(
         f"- **Warmup Frames Excluded:** {qc.get('warmup_frames_excluded', 60)} frames",
         f"- **Invalid Tracking Intervals:** {qc.get('invalid_tracking_interval_count', 0)}",
         f"- **Implausible Speed Jumps:** {qc.get('implausible_speed_interval_count', 0)}",
+        f"- **Sudden Centroid Jumps:** {qc.get('sudden_jump_interval_count', 0)}",
+        f"- **Multi-Candidate Contour Frames:** {qc.get('multi_candidate_frame_count', 0)}",
         "",
         "### QC Findings",
         findings_text,
@@ -129,6 +138,7 @@ def write_video_report(
         "",
         "## 4. Scientific Notes & Limitations",
         "- **Behavioral Proxies Only:** Locomotor velocity, distance, and zone preference are candidate behavioral proxies and do NOT constitute a validated biological diagnosis of anxiety or stress.",
+        "- **Geometric Zone Rule:** The half-height divider (`Y = height // 2`) is a geometric rule, not evidence that the fish was correctly detected.",
         "- **Sample Independence:** A single video recording cannot be interpreted as an independent biological replicate without explicit experimental protocol documentation.",
         "- **Tracking Technology:** Centroid detection uses adaptive background subtraction (MOG2). Inherent limitations include potential foreground absorption during prolonged stationarity and surface reflection artifacts.",
     ])
@@ -423,9 +433,20 @@ def _write_single_metric_comparison(
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt  # type: ignore
 
+    normalized_target = metric_name.replace(".", "_").casefold()
     rows = [row for row in descriptive if row["metric"] == metric_name]
     if not rows:
-        rows = [row for row in descriptive if metric_name.casefold() in row["metric"].casefold()]
+        rows = [
+            row
+            for row in descriptive
+            if row["metric"].replace(".", "_").casefold() == normalized_target
+        ]
+    if not rows:
+        rows = [
+            row
+            for row in descriptive
+            if normalized_target in row["metric"].replace(".", "_").casefold()
+        ]
 
     figure, axis = plt.subplots(figsize=(7.5, 4.5))
     if rows:
@@ -554,7 +575,7 @@ Every video subdirectory adheres to consistent numeric prefixing for immediate o
 2. **`02_Spatial_Heatmap.png`**: 2D Gaussian density estimation of fish tank position.
 3. **`03_Swimming_Trajectory.png`**: Reconstructed 2D coordinate path showing overall exploration.
 4. **`04_Swimming_Speed.png`**: Instantaneous speed over time (calibrated px/s or cm/s if scale provided).
-5. **`05_Zone_Occupancy.png`**: Proportion of time spent in Bottom, Middle, and Top tank vertical zones.
+5. **`05_Zone_Occupancy.png`**: Proportion of time spent in TOP and BOTTOM tank vertical zones.
 6. **`06_Behavior_Dashboard.png`**: Consolidated four-panel view of trajectory, speed, heatmap, and occupancy.
 7. **`07_Frame_Metrics.csv`**: Raw per-frame measurements (timestamp, coordinates, instantaneous velocity, active zone).
 8. **`08_Video_Report.md`**: Text summary recording video metadata, QC status, detection coverage, and metric values.
@@ -622,7 +643,7 @@ def _render_final_research_report(
         "## 4. Behavioral Measurement Definitions",
         "",
         "- **Mean Swimming Speed (`mean_swimming_speed`):** Average velocity computed exclusively across valid consecutive frame detections (uncalibrated px/s unless spatial calibration applied).",
-        "- **Spatial Zone Occupancy (`zone_occupancy_Bottom`, `zone_occupancy_Top`):** Fraction of tracked frames located in vertical tank divisions, quantifying exploration vs. bottom dwelling.",
+        "- **Spatial Zone Occupancy (`zone_occupancy.BOTTOM`, `zone_occupancy.TOP`):** Fraction of tracked frames located in vertical tank divisions, quantifying exploration vs. bottom dwelling.",
         "- **Total Tracked Distance (`total_tracked_distance`):** Cumulative Euclidean distance traveled during valid tracking intervals.",
         "- **Freezing Duration (`freezing_duration_seconds`):** Cumulative duration during which fish movement remained below the immobility threshold for at least the minimum bout duration.",
         "- **Implausible Speed Jumps:** Extreme displacement between adjacent frames exceeding biological plausibility, flagged during automated QC.",
@@ -645,18 +666,42 @@ def _render_final_research_report(
     return "\n".join(lines) + "\n"
 
 
+def _exploratory_metric_rows(state: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for dose_number in (1, 2, 3):
+        dose = state["doses"].get(str(dose_number), {})
+        for video in dose.get("videos", []):
+            if not video.get("included") or video.get("duplicate_of"):
+                continue
+            attempt = _active_attempt(video)
+            if not attempt and video.get("attempts"):
+                attempt = video["attempts"][-1]
+            if attempt and (attempt.get("status") == "COMPLETED" or attempt.get("metrics_summary")):
+                row: dict[str, Any] = {
+                    "dose_number": dose_number,
+                    "video_id": video["video_id"],
+                    "subject_id": video.get("subject_id"),
+                    "tank_id": video.get("tank_id"),
+                }
+                for name, metric in attempt.get("metrics_summary", {}).items():
+                    _flatten_metric(row, name, metric)
+                rows.append(row)
+    return rows
+
+
 def generate_final_reports(
     root: Path,
     state: dict[str, Any],
     *,
     include_dashboard: bool = True,
     export_root: Path | None = None,
+    allow_exploratory: bool = False,
 ) -> list[str]:
-    if any(state["doses"][str(number)]["status"] != "APPROVED" for number in (1, 2, 3)):
+    if not allow_exploratory and any(state["doses"][str(number)]["status"] != "APPROVED" for number in (1, 2, 3)):
         raise ValueError("All three doses must be approved before final comparison")
     final = root / "Final_Conclusion"
     final.mkdir(parents=True, exist_ok=True)
-    metric_rows = _approved_metric_rows(state)
+    metric_rows = _exploratory_metric_rows(state) if allow_exploratory else _approved_metric_rows(state)
     descriptive = _descriptive_rows(metric_rows)
     descriptive_fields = [
         "dose",

@@ -9,7 +9,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from .discovery import discover_video_paths, fingerprint_file, read_video_metadata
+from .discovery import (
+    discover_video_paths,
+    fingerprint_file,
+    read_video_metadata,
+    select_preferred_video_paths,
+)
 from .models import ExperimentalDesign, WorkflowError
 from .storage import read_json, write_json_atomic
 
@@ -250,15 +255,18 @@ class FishPhDProject:
             raise WorkflowError(f"Migration failed and was rolled back: {exc}") from exc
 
 
-    def configure_dose(self, dose_number: int, folder: Path) -> None:
+    def configure_dose(
+        self, dose_number: int, folder: Path, *, allow_exploratory: bool = False
+    ) -> None:
         self._require_dose_number(dose_number)
         current = self._state["doses"][str(dose_number)]
-        if current["status"] == "APPROVED":
+        if current["status"] == "APPROVED" and not allow_exploratory:
             raise WorkflowError("Roll back dose approval before changing its source folder")
-        for prior_number in range(dose_number - 1, 0, -1):
-            prior = self._state["doses"][str(prior_number)]
-            if prior["status"] != "APPROVED":
-                raise WorkflowError(f"Dose {prior_number} must be approved first")
+        if not allow_exploratory:
+            for prior_number in range(dose_number - 1, 0, -1):
+                prior = self._state["doses"][str(prior_number)]
+                if prior["status"] != "APPROVED":
+                    raise WorkflowError(f"Dose {prior_number} must be approved first")
         source = folder.resolve()
         if not source.is_dir():
             raise WorkflowError(f"Dose folder does not exist: {source}")
@@ -269,7 +277,9 @@ class FishPhDProject:
         self._state["updated_at"] = utc_now()
         self._save()
 
-    def discover_dose(self, dose_number: int) -> list[dict[str, Any]]:
+    def discover_dose(
+        self, dose_number: int, *, prefer_cropped: bool = False
+    ) -> list[dict[str, Any]]:
         self._require_dose_number(dose_number)
         dose = self._state["doses"][str(dose_number)]
         if dose["status"] == "APPROVED":
@@ -282,6 +292,14 @@ class FishPhDProject:
             (int(item["video_id"].split("_")[-1]) for item in dose["videos"]),
             default=0,
         )
+        known_legacy_fingerprints: set[str] = set()
+        if prefer_cropped:
+            for item in dose["videos"]:
+                for attempt in item.get("attempts", []):
+                    if self._is_legacy_calibrated_attempt(attempt):
+                        fp = attempt.get("input_fingerprint_sha256") or item.get("fingerprint_sha256")
+                        if fp:
+                            known_legacy_fingerprints.add(str(fp))
         discovered: list[dict[str, Any]] = []
         fingerprint_owner: dict[str, str] = {}
         for other_number in (1, 2, 3):
@@ -294,12 +312,55 @@ class FishPhDProject:
                         f"Dose_{other_number}/{other['video_id']}",
                     )
         seen_paths: set[str] = set()
-        for path in discover_video_paths(source):
+        candidate_paths = (
+            select_preferred_video_paths(
+                source,
+                prefer_cropped=True,
+                known_legacy_fingerprints=known_legacy_fingerprints,
+            )
+            if prefer_cropped
+            else discover_video_paths(source)
+        )
+        if prefer_cropped and known_legacy_fingerprints and candidate_paths:
+            candidate_fps = [(p, fingerprint_file(p)) for p in candidate_paths]
+            if all(fp in known_legacy_fingerprints for _, fp in candidate_fps):
+                names = ", ".join(p.name for p, _ in candidate_fps)
+                raise WorkflowError(
+                    f"Dose {dose_number} folder '{source}' contains only uncropped legacy recordings "
+                    f"matching prior full-frame calibration inputs ({names}). Provide the cropped videos first."
+                )
+        candidate_relatives = {path.relative_to(source).as_posix() for path in candidate_paths}
+        reusable_legacy_slots: list[dict[str, Any]] = []
+        if prefer_cropped:
+            reusable_legacy_slots = [
+                item
+                for item in sorted(dose["videos"], key=lambda v: v["video_id"])
+                if item["relative_path"] not in candidate_relatives
+                and (
+                    not item.get("attempts")
+                    or all(self._is_legacy_calibrated_attempt(att) for att in item["attempts"])
+                )
+            ]
+        reused_video_ids: set[str] = set()
+        for path in candidate_paths:
             relative = path.relative_to(source).as_posix()
             seen_paths.add(relative)
             fingerprint = fingerprint_file(path)
             prior = existing_by_path.get(relative)
-            if prior is None:
+            if prior is None and reusable_legacy_slots:
+                prior = reusable_legacy_slots.pop(0)
+                reused_video_ids.add(prior["video_id"])
+                prior["relative_path"] = relative
+                prior["source_path"] = str(path.resolve())
+                prior["fingerprint_sha256"] = fingerprint
+                prior["included"] = True
+                prior["exclusion_reason"] = None
+                prior["duplicate_of"] = None
+                prior["metadata"] = read_video_metadata(path)
+                prior["active_run_id"] = None
+                prior["approval_status"] = "PENDING"
+                prior["available"] = True
+            elif prior is None:
                 next_number += 1
                 prior = {
                     "video_id": f"Video_{next_number:03d}",
@@ -338,11 +399,14 @@ class FishPhDProject:
             output = self.root / f"Dose_{dose_number}" / prior["video_id"] / "attempts"
             output.mkdir(parents=True, exist_ok=True)
         for relative, prior in existing_by_path.items():
-            if relative not in seen_paths:
+            if relative not in seen_paths and prior["video_id"] not in reused_video_ids:
                 prior["available"] = False
+                if prefer_cropped:
+                    prior["included"] = False
+                    prior["exclusion_reason"] = "Superseded by cropped video input"
                 prior["metadata"] = {
                     "status": "MISSING",
-                    "error": "Previously discovered source file is no longer present",
+                    "error": "Previously discovered source file is no longer present in active input set",
                 }
                 discovered.append(prior)
         dose["videos"] = sorted(discovered, key=lambda item: item["video_id"])
@@ -370,7 +434,9 @@ class FishPhDProject:
 
         return assess_statistical_eligibility(self._state)
 
-    def generate_final_reports(self, *, include_dashboard: bool = True) -> list[str]:
+    def generate_final_reports(
+        self, *, include_dashboard: bool = True, allow_exploratory: bool = False
+    ) -> list[str]:
         from .reporting import generate_final_reports
 
         try:
@@ -379,13 +445,226 @@ class FishPhDProject:
                 self._state,
                 include_dashboard=include_dashboard,
                 export_root=self.export_root,
+                allow_exploratory=allow_exploratory,
             )
         except ValueError as error:
             raise WorkflowError(str(error)) from error
         self._state["final_comparison_status"] = "FRESH"
         self._state["updated_at"] = utc_now()
         self._save()
+        if self.export_root:
+            stale_notice = self.export_root / "STALE_NOTICE.md"
+            stale_notice.unlink(missing_ok=True)
         return outputs
+
+    @staticmethod
+    def _is_legacy_calibrated_attempt(attempt: dict[str, Any]) -> bool:
+        params = attempt.get("processing_parameters") or {}
+        mode = params.get("analysis_mode")
+        if mode == "PRE_CROPPED_VIDEO":
+            return False
+        if mode in {"LEGACY_CALIBRATED", "CALIBRATED"}:
+            return True
+        if params.get("roi_polygon_px") is not None or params.get("dividing_line_px") is not None:
+            return True
+        cal_status = str(params.get("calibration_status") or "")
+        return bool(cal_status and cal_status != "BYPASSED_PRE_CROPPED_VIDEO")
+
+    @classmethod
+    def _is_legacy_calibrated_run(cls, dose: dict[str, Any], run_record: dict[str, Any]) -> bool:
+        params = run_record.get("processing_parameters") or {}
+        if params.get("analysis_mode") == "PRE_CROPPED_VIDEO":
+            return False
+        if params.get("type") == "per_video_calibrated_geometry":
+            return True
+        if params.get("roi_polygon_px") is not None or params.get("dividing_line_px") is not None:
+            return True
+        for item in run_record.get("video_results", []):
+            vid_id = item.get("video_id")
+            att_id = item.get("attempt_run_id")
+            video = next((v for v in dose.get("videos", []) if v.get("video_id") == vid_id), None)
+            if not video:
+                continue
+            attempt = next((a for a in video.get("attempts", []) if a.get("run_id") == att_id), None)
+            if attempt and cls._is_legacy_calibrated_attempt(attempt):
+                return True
+        return False
+
+    def mark_legacy_runs_stale(
+        self,
+        target_mode: str = "PRE_CROPPED_VIDEO",
+        *,
+        clear_dose_folders: bool = False,
+    ) -> list[int]:
+        """Mark older calibrated dose runs/summaries stale without overwriting history."""
+        if target_mode != "PRE_CROPPED_VIDEO":
+            return []
+        marked_doses: list[int] = []
+        for dose_number in (1, 2, 3):
+            dose = self._state["doses"][str(dose_number)]
+            active_id = dose.get("active_run_id")
+            pending_id = dose.get("pending_run_id")
+            active_run = next((r for r in dose.get("runs", []) if r.get("run_id") == active_id), None)
+            pending_run = next((r for r in dose.get("runs", []) if r.get("run_id") == pending_id), None)
+
+            legacy_active = active_run is not None and self._is_legacy_calibrated_run(dose, active_run)
+            legacy_pending = pending_run is not None and self._is_legacy_calibrated_run(dose, pending_run)
+            if not (legacy_active or legacy_pending):
+                continue
+
+            already_marked = (
+                dose.get("summary_status") == "STALE"
+                and dose.get("status") != "APPROVED"
+                and (not legacy_active or active_run.get("stale") is True)
+                and (not legacy_pending or pending_run.get("stale") is True)
+                and (not clear_dose_folders or dose.get("folder") is None)
+            )
+            if already_marked:
+                continue
+
+            for run in dose.get("runs", []):
+                if self._is_legacy_calibrated_run(dose, run):
+                    run["stale"] = True
+                    run["stale_reason"] = f"Legacy calibration superseded by {target_mode} mode"
+
+            if dose.get("status") == "APPROVED":
+                dose["status"] = "REVIEW"
+            dose["summary_status"] = "STALE"
+            dose["stale_reason"] = f"Legacy calibration superseded by {target_mode} mode"
+            if legacy_pending:
+                dose["pending_run_id"] = None
+            if clear_dose_folders and dose.get("folder"):
+                dose["legacy_folder"] = dose["folder"]
+                dose["folder"] = None
+            marked_doses.append(dose_number)
+
+        if marked_doses:
+            self._state["final_comparison_status"] = "STALE"
+            self._state["updated_at"] = utc_now()
+            self._append_history(
+                "approvals.json",
+                "events",
+                {
+                    "timestamp": utc_now(),
+                    "action": "MARK_LEGACY_CALIBRATED_RUNS_STALE",
+                    "target_mode": target_mode,
+                    "doses": marked_doses,
+                },
+            )
+            self._save()
+            if self.export_root:
+                from .storage import write_text_atomic
+
+                notice = (
+                    "# Legacy Calibration Outputs Marked Stale\n\n"
+                    "Previous outputs in `FISH_PHD_RESULTS/` were generated with legacy full-frame tank calibration.\n"
+                    f"Affected doses: {', '.join(f'Dose_{d}' for d in marked_doses)}.\n\n"
+                    "Historical attempts remain preserved in `.fish_phd_internal/` for rollback.\n"
+                    "New `PRE_CROPPED_VIDEO` processing runs will create fresh attempts and update deliverables.\n"
+                )
+                write_text_atomic(self.export_root / "STALE_NOTICE.md", notice)
+        return marked_doses
+
+    def archive_legacy_public_results(
+        self,
+        *,
+        reason: str = "Legacy automatic calibration and full-frame outputs archived before PRE_CROPPED_VIDEO workflow",
+        preserve_names: tuple[str, ...] = ("README.md",),
+    ) -> dict[str, Any]:
+        """Safely archive obsolete public outputs into .fish_phd_internal/archives and verify before clearing."""
+        if not self.export_root or not self.export_root.exists():
+            return {"archived_count": 0, "archive_dir": None, "manifest_path": None}
+
+        entries = [
+            entry
+            for entry in sorted(self.export_root.iterdir(), key=lambda p: p.name.casefold())
+            if entry.name not in preserve_names
+        ]
+        if not entries:
+            return {"archived_count": 0, "archive_dir": None, "manifest_path": None}
+
+        timestamp_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archive_dir = self.root / "archives" / f"legacy_public_results_{timestamp_slug}_{uuid.uuid4().hex[:8]}"
+        archive_dir.mkdir(parents=True, exist_ok=False)
+
+        archived_files: list[dict[str, Any]] = []
+        for entry in entries:
+            dest = archive_dir / entry.name
+            if entry.is_dir():
+                shutil.copytree(entry, dest)
+                for src_file in sorted(entry.rglob("*")):
+                    if src_file.is_file():
+                        rel = src_file.relative_to(self.export_root).as_posix()
+                        dst_file = archive_dir / rel
+                        archived_files.append(
+                            {
+                                "original_path": str(src_file.resolve()),
+                                "archive_path": str(dst_file.resolve()),
+                                "relative_path": rel,
+                                "size_bytes": src_file.stat().st_size,
+                                "sha256": fingerprint_file(src_file),
+                            }
+                        )
+            elif entry.is_file():
+                shutil.copy2(entry, dest)
+                rel = entry.relative_to(self.export_root).as_posix()
+                archived_files.append(
+                    {
+                        "original_path": str(entry.resolve()),
+                        "archive_path": str(dest.resolve()),
+                        "relative_path": rel,
+                        "size_bytes": entry.stat().st_size,
+                        "sha256": fingerprint_file(entry),
+                    }
+                )
+
+        # Verify completeness and integrity of every archived file BEFORE deleting anything
+        for item in archived_files:
+            dst = Path(item["archive_path"])
+            if not dst.is_file():
+                raise WorkflowError(f"Archive verification failed: missing file {dst}")
+            if dst.stat().st_size != item["size_bytes"]:
+                raise WorkflowError(f"Archive verification failed: size mismatch for {dst}")
+            if fingerprint_file(dst) != item["sha256"]:
+                raise WorkflowError(f"Archive verification failed: checksum mismatch for {dst}")
+
+        manifest = {
+            "archived_at_utc": utc_now(),
+            "reason": reason,
+            "export_root": str(self.export_root.resolve()),
+            "archive_dir": str(archive_dir.resolve()),
+            "preserved_root_files": list(preserve_names),
+            "file_count": len(archived_files),
+            "files": archived_files,
+        }
+        manifest_path = archive_dir / "archive_manifest.json"
+        write_json_atomic(manifest_path, manifest)
+        if not manifest_path.is_file():
+            raise WorkflowError("Archive verification failed: manifest could not be written")
+
+        # Only after archive verification passes, remove obsolete entries from public export_root
+        for entry in entries:
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            elif entry.is_file():
+                entry.unlink()
+
+        self._append_history(
+            "approvals.json",
+            "events",
+            {
+                "timestamp": utc_now(),
+                "action": "ARCHIVE_LEGACY_PUBLIC_RESULTS",
+                "archive_dir": str(archive_dir.resolve()),
+                "file_count": len(archived_files),
+                "reason": reason,
+            },
+        )
+        return {
+            "archived_count": len(archived_files),
+            "archive_dir": str(archive_dir.resolve()),
+            "manifest_path": str(manifest_path.resolve()),
+        }
 
     def set_experimental_design(
         self,
@@ -500,6 +779,7 @@ class FishPhDProject:
                 "dose_folder": self._state["doses"][str(dose_number)]["folder"],
                 "dose_number": dose_number,
                 "video_id": video_id,
+                "analysis_mode": parameters.get("analysis_mode"),
                 "subject_id": video.get("subject_id"),
                 "fish_id": video.get("fish_id"),
                 "tank_id": video.get("tank_id"),
@@ -563,6 +843,8 @@ class FishPhDProject:
         self._state["updated_at"] = utc_now()
         self._append_history("manifest.json", "attempts", record)
         self._save()
+        if self.export_root and record.get("status") == "COMPLETED":
+            self._export_clean_video_deliverables(dose_number, video, record)
         return copy.deepcopy(record)
 
     def process_dose(
@@ -570,7 +852,7 @@ class FishPhDProject:
         dose_number: int,
         *,
         processor_factory: Callable[[str], VideoProcessor],
-        parameters: dict[str, Any],
+        parameters: dict[str, Any] | Callable[[str], dict[str, Any]],
     ) -> dict[str, Any]:
         """Process every eligible video sequentially into a new immutable dose run."""
         self._require_dose_number(dose_number)
@@ -594,11 +876,12 @@ class FishPhDProject:
         results: list[dict[str, Any]] = []
         for video in eligible:
             try:
+                vid_params = parameters(video["video_id"]) if callable(parameters) else parameters
                 attempt = self.process_video(
                     dose_number,
                     video["video_id"],
                     processor_factory(video["video_id"]),
-                    parameters=parameters,
+                    parameters=vid_params,
                 )
                 qc_status = attempt.get("quality_control", {}).get("status", "REVIEW")
                 results.append(
@@ -633,7 +916,11 @@ class FishPhDProject:
             "dose_number": dose_number,
             "status": "PENDING_APPROVAL",
             "created_at": utc_now(),
-            "processing_parameters": copy.deepcopy(parameters),
+            "processing_parameters": (
+                copy.deepcopy(parameters)
+                if not callable(parameters)
+                else {"type": "per_video_parameters"}
+            ),
             "videos_processed": len(results),
             "successful": successful,
             "failed_or_qc_flagged": len(results) - successful,
@@ -643,14 +930,19 @@ class FishPhDProject:
         dose.setdefault("runs", []).append(batch)
         dose["pending_run_id"] = dose_run_id
         dose["status"] = "PROCESSED"
-        dose["summary_status"] = "STALE"
+        dose["summary_status"] = "FRESH"
         self._state["final_comparison_status"] = "STALE"
         self._state["updated_at"] = utc_now()
         self._save()
+        if self.export_root:
+            from .reporting import write_dose_reports
+            write_dose_reports(self.root, self._state, dose_number, export_root=self.export_root)
         return copy.deepcopy(batch)
 
-    def approve_dose_run(self, dose_number: int) -> dict[str, Any]:
-        """Approve PASS results from the pending dose run and retain all flagged failures."""
+    def approve_dose_run(
+        self, dose_number: int, *, allow_exploratory: bool = False
+    ) -> dict[str, Any]:
+        """Approve results from the pending dose run and retain all flagged failures."""
         self._require_dose_number(dose_number)
         dose = self._state["doses"][str(dose_number)]
         pending = dose.get("pending_run_id")
@@ -659,7 +951,9 @@ class FishPhDProject:
         batch = self._dose_run_record(dose, pending)
         approved_ids: list[str] = []
         for item in batch["video_results"]:
-            if item["processing_status"] != "COMPLETED" or item["qc_status"] != "PASS":
+            if item["processing_status"] != "COMPLETED":
+                continue
+            if not allow_exploratory and item["qc_status"] != "PASS":
                 continue
             self.approve_attempt(
                 dose_number, item["video_id"], item["attempt_run_id"]
@@ -725,8 +1019,11 @@ class FishPhDProject:
         if not candidates:
             raise WorkflowError("No earlier approved dose version is available for rollback")
         target = candidates[-1]
+        approved_set = set(target.get("approved_video_ids", []))
         for item in target["video_results"]:
-            if item["processing_status"] == "COMPLETED" and item["qc_status"] == "PASS":
+            if item["processing_status"] == "COMPLETED" and (
+                item["qc_status"] == "PASS" or item["video_id"] in approved_set
+            ):
                 self.restore_attempt(
                     dose_number, item["video_id"], item["attempt_run_id"]
                 )

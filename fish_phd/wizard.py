@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from .models import WorkflowError
 from .project import FishPhDProject
-from .tracking import DEFAULT_PARAMETERS, OpenCVVideoProcessor
+from .tracking import ANALYSIS_MODE_PRE_CROPPED, DEFAULT_PARAMETERS, OpenCVVideoProcessor
 
 
 def run_wizard(
@@ -22,11 +22,12 @@ def run_wizard(
     """Run the automated multi-dose fish tracking workflow.
 
     The application is fully automated except for dose-folder selection and dose-level decisions.
-    Zero biological metadata prompts are issued; missing metadata is stored as null.
+    Zero biological metadata or calibration prompts are issued; missing metadata is stored as null.
     """
     _input = input_func or input
     _output = output_func or print
-    _params = parameters or {}
+    _params = {"analysis_mode": ANALYSIS_MODE_PRE_CROPPED, **(parameters or {})}
+    is_pre_cropped = _params.get("analysis_mode") == ANALYSIS_MODE_PRE_CROPPED
 
     project_path = Path(project_path).resolve()
     resolved_export = Path(export_path).resolve() if export_path else None
@@ -41,6 +42,14 @@ def run_wizard(
     if (project_path / "project_state.json").exists():
         project = FishPhDProject.open(project_path, export_root=resolved_export)
         _output("Resumed active research project session.")
+        if is_pre_cropped:
+            stale_doses = project.mark_legacy_runs_stale(
+                ANALYSIS_MODE_PRE_CROPPED, clear_dose_folders=True
+            )
+            if stale_doses:
+                _output(
+                    f"Marked legacy calibrated runs as stale for Dose(s): {', '.join(map(str, stale_doses))}."
+                )
     else:
         project = FishPhDProject.initialize(project_path, export_root=resolved_export)
         _output("Initialized new research project session.")
@@ -71,14 +80,19 @@ def run_wizard(
 
             # 1. Folder selection if not configured
             if not dose.get("folder"):
+                folder_prompt = (
+                    f"Select cropped Dose {dose_number} folder: "
+                    if is_pre_cropped
+                    else f"Select Dose {dose_number} folder: "
+                )
                 while True:
-                    folder_str = _input(f"Select Dose {dose_number} folder: ").strip().strip('"').strip("'")
+                    folder_str = _input(folder_prompt).strip().strip('"').strip("'")
                     folder = Path(folder_str).resolve()
                     if folder.is_dir():
                         break
                     _output(f"Error: Directory not found: {folder}")
                 project.configure_dose(dose_number, folder)
-                project.discover_dose(dose_number)
+                project.discover_dose(dose_number, prefer_cropped=is_pre_cropped)
 
             # 2. Process all videos automatically if not already processed in a pending run
             dose = project.status()["doses"][str(dose_number)]

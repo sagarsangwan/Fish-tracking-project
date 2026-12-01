@@ -122,8 +122,10 @@ def compute_video_metrics(
         cell_y = min(grid - 1, max(0, int(y / frame_height * grid)))
         occupied_cells.add((cell_x, cell_y))
         zone = row.get("zone")
-        if zone:
-            zone_counts[str(zone)] = zone_counts.get(str(zone), 0) + 1
+        zone_str = str(zone) if zone is not None else ""
+        has_valid_zone = bool(zone_str) and zone_str.upper() != "UNKNOWN"
+        if has_valid_zone:
+            zone_counts[zone_str] = zone_counts.get(zone_str, 0) + 1
         if previous is not None and int(row["frame"]) == int(previous["frame"]) + 1:
             dx = x - float(previous["x"])
             dy = y - float(previous["y"])
@@ -141,15 +143,24 @@ def compute_video_metrics(
             if elapsed > 0:
                 distances.append(distance)
                 speeds.append((int(row["frame"]), distance / elapsed, elapsed))
-            if zone and previous.get("zone") and zone != previous.get("zone"):
+            prev_zone = previous.get("zone")
+            prev_zone_str = str(prev_zone) if prev_zone is not None else ""
+            if (
+                has_valid_zone
+                and prev_zone_str
+                and prev_zone_str.upper() != "UNKNOWN"
+                and zone_str != prev_zone_str
+            ):
                 transitions += 1
         previous = row
 
     valid_zone_frames = sum(zone_counts.values())
     zone_durations: dict[str, float] = {}
     for current, following in zip(trajectory, trajectory[1:]):
+        if current.get("x") is None or current.get("y") is None:
+            continue
         zone = current.get("zone")
-        if not zone:
+        if not zone or str(zone).upper() == "UNKNOWN":
             continue
         current_time = float(
             current.get("timestamp_seconds", (int(current["frame"]) - 1) / fps)
@@ -169,8 +180,18 @@ def compute_video_metrics(
         if valid_zone_seconds
         else {}
     )
+    target_zone_norm = params.latency_target_zone.casefold()
     latency_row = next(
-        (row for row in trajectory if row.get("zone") == params.latency_target_zone), None
+        (
+            row
+            for row in trajectory
+            if row.get("x") is not None
+            and row.get("y") is not None
+            and row.get("zone") is not None
+            and str(row["zone"]).upper() != "UNKNOWN"
+            and str(row["zone"]).casefold() == target_zone_norm
+        ),
+        None,
     )
     latency = (
         float(

@@ -13,6 +13,7 @@ def generate_video_figures(
     frame_width: int,
     frame_height: int,
     divider_y: int,
+    analysis_mode: str = "PRE_CROPPED_VIDEO",
 ) -> list[str]:
     cache = Path(tempfile.gettempdir()) / "fish_phd_matplotlib_cache"
     cache.mkdir(parents=True, exist_ok=True)
@@ -28,6 +29,17 @@ def generate_video_figures(
     ys = [float(row["y"]) for row in valid]
     speed_rows = [row for row in records if row.get("speed") is not None]
 
+    top_label = "TOP" if analysis_mode == "PRE_CROPPED_VIDEO" else "Top"
+    bottom_label = "BOTTOM" if analysis_mode == "PRE_CROPPED_VIDEO" else "Bottom"
+    counts = {
+        top_label: sum(str(row.get("zone", "")).upper() == "TOP" for row in valid),
+        bottom_label: sum(str(row.get("zone", "")).upper() == "BOTTOM" for row in valid),
+    }
+
+    top_text_y = max(frame_height * 0.06, divider_y * 0.5)
+    bottom_text_y = min(frame_height * 0.94, divider_y + (frame_height - divider_y) * 0.5)
+    text_x = frame_width * 0.02
+
     figure, axes = plt.subplots(2, 2, figsize=(13, 8))
     trajectory, depth, speed_axis, zones = axes.flat
     if valid:
@@ -36,13 +48,14 @@ def generate_video_figures(
         trajectory.scatter(xs[-1], ys[-1], color="darkred", label="Last valid", zorder=3)
         depth.plot(times, ys, linewidth=0.8)
     else:
-        trajectory.text(0.5, 0.5, "No valid centroids", ha="center", va="center")
-        depth.text(0.5, 0.5, "No valid centroids", ha="center", va="center")
+        trajectory.text(0.5, 0.5, "No valid centroids", ha="center", va="center", transform=trajectory.transAxes)
+        depth.text(0.5, 0.5, "No valid centroids", ha="center", va="center", transform=depth.transAxes)
     for axis in (trajectory, depth):
-        axis.axhline(divider_y, linestyle="--", color="crimson", label="Zone divider")
-        axis.invert_yaxis()
+        axis.axhline(divider_y, linestyle="--", color="crimson", label=f"Zone divider (Y={divider_y})")
+        axis.set_ylim(frame_height, 0)
     trajectory.set_xlim(0, frame_width)
-    trajectory.set_ylim(frame_height, 0)
+    trajectory.text(text_x, top_text_y, "TOP ZONE", color="#1b7837", fontsize=8, fontweight="bold", alpha=0.85)
+    trajectory.text(text_x, bottom_text_y, "BOTTOM ZONE", color="#1b7837", fontsize=8, fontweight="bold", alpha=0.85)
     trajectory.set_title("Tracked centroid trajectory")
     trajectory.set_xlabel("X (pixels)")
     trajectory.set_ylabel("Y (pixels)")
@@ -62,9 +75,6 @@ def generate_video_figures(
     speed_axis.set_title("Gap-aware swimming speed")
     speed_axis.set_xlabel("Time (seconds)")
     speed_axis.set_ylabel("Speed (pixel units/second unless calibrated)")
-    counts = {
-        name: sum(row.get("zone") == name for row in valid) for name in ("Top", "Bottom")
-    }
     zones.bar(counts.keys(), counts.values(), color=["#4c72b0", "#c44e52"])
     zones.set_title("Valid detected frames by zone")
     zones.set_ylabel("Frame count")
@@ -75,14 +85,22 @@ def generate_video_figures(
 
     heatmap_figure, heatmap_axis = plt.subplots(figsize=(9, 6))
     if valid:
-        histogram = heatmap_axis.hist2d(xs, ys, bins=35, cmap="YlOrRd")
+        histogram = heatmap_axis.hist2d(
+            xs,
+            ys,
+            bins=35,
+            range=[[0, frame_width], [0, frame_height]],
+            cmap="YlOrRd",
+        )
         heatmap_figure.colorbar(histogram[3], ax=heatmap_axis, label="Valid detected frame count")
     else:
-        heatmap_axis.text(0.5, 0.5, "No valid centroids", ha="center", va="center")
-    heatmap_axis.axhline(divider_y, linestyle="--", color="black", label="Zone divider")
+        heatmap_axis.text(0.5, 0.5, "No valid centroids", ha="center", va="center", transform=heatmap_axis.transAxes)
+    heatmap_axis.axhline(divider_y, linestyle="--", color="black", label=f"Zone divider (Y={divider_y})")
     heatmap_axis.set_xlim(0, frame_width)
     heatmap_axis.set_ylim(frame_height, 0)
-    heatmap_axis.set_title("Spatial detection density")
+    heatmap_axis.text(text_x, top_text_y, "TOP ZONE", color="#006400", fontsize=9, fontweight="bold")
+    heatmap_axis.text(text_x, bottom_text_y, "BOTTOM ZONE", color="#006400", fontsize=9, fontweight="bold")
+    heatmap_axis.set_title(f"Spatial detection density ({frame_width}x{frame_height}, divider Y={divider_y})")
     heatmap_axis.set_xlabel("X (pixels)")
     heatmap_axis.set_ylabel("Y (pixels)")
     heatmap_axis.legend(loc="best")
@@ -98,12 +116,13 @@ def generate_video_figures(
         traj_ax.scatter(xs[0], ys[0], color="green", label="Start", zorder=3)
         traj_ax.scatter(xs[-1], ys[-1], color="darkred", label="End", zorder=3)
     else:
-        traj_ax.text(0.5, 0.5, "No valid centroids", ha="center", va="center")
-    traj_ax.axhline(divider_y, linestyle="--", color="crimson", label="Zone divider")
+        traj_ax.text(0.5, 0.5, "No valid centroids", ha="center", va="center", transform=traj_ax.transAxes)
+    traj_ax.axhline(divider_y, linestyle="--", color="crimson", label=f"Zone divider (Y={divider_y})")
     traj_ax.set_xlim(0, frame_width)
     traj_ax.set_ylim(frame_height, 0)
-    traj_ax.invert_yaxis()
-    traj_ax.set_title("Fish Swimming Trajectory (2D Reconstruction)")
+    traj_ax.text(text_x, top_text_y, "TOP ZONE", color="#1b7837", fontsize=9, fontweight="bold")
+    traj_ax.text(text_x, bottom_text_y, "BOTTOM ZONE", color="#1b7837", fontsize=9, fontweight="bold")
+    traj_ax.set_title(f"Fish Swimming Trajectory (2D Reconstruction, divider Y={divider_y})")
     traj_ax.set_xlabel("X coordinate (pixels)")
     traj_ax.set_ylabel("Y coordinate (pixels)")
     traj_ax.legend(loc="best")
