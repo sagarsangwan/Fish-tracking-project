@@ -113,13 +113,13 @@ class CroppedVideoModeTests(unittest.TestCase):
                 self.assertTrue(ok)
                 self.assertEqual(frame.shape[0], height)
                 self.assertEqual(frame.shape[1], width)
-                # Green channel dominates over blue and red along the divider line
+                # Verify horizontal yellow dividing line across full frame width in tracked video (BGR: 0, 255, 255)
                 left_px = frame[expected_div, 5]
                 mid_px = frame[expected_div, width // 2]
                 right_px = frame[expected_div, width - 5]
                 for px in (left_px, mid_px, right_px):
                     self.assertGreater(int(px[1]), int(px[0]) + 80)
-                    self.assertGreater(int(px[1]), int(px[2]) + 80)
+                    self.assertGreater(int(px[2]), int(px[0]) + 80)
 
     def test_zone_classification_top_bottom_and_unknown_in_400px_video(self) -> None:
         from fish_phd.tracking import OpenCVVideoProcessor

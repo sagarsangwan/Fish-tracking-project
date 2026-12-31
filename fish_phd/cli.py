@@ -113,6 +113,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = sub.add_parser("report", help="Generate final descriptive comparison and eligibility")
     report.add_argument("project", type=Path)
+
+    refresh = sub.add_parser(
+        "refresh-derived",
+        help="Recompute derived events, charts (10-16), and reports from existing trajectory.csv without decoding video",
+    )
+    refresh.add_argument("attempt_dir", type=Path)
+    refresh.add_argument("--export-dir", type=Path)
+    refresh.add_argument("--video-id")
+    refresh.add_argument("--parameters", help="JSON object or path to a JSON file")
+    refresh.add_argument("--seek-qc-frames", action="store_true")
     return parser
 
 
@@ -127,6 +137,84 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .wizard import run_wizard
 
             return run_wizard(args.project)
+        if args.command == "refresh-derived":
+            from .tracking import recompute_derived_artifacts_from_csv
+
+            out = recompute_derived_artifacts_from_csv(
+                args.attempt_dir,
+                video_id=args.video_id,
+                parameter_overrides=_json_parameters(args.parameters),
+                use_source_video_for_qc_sheet=bool(args.seek_qc_frames),
+            )
+            if args.export_dir:
+                import os
+                import shutil
+                from .control_group import _summarize_csv_metrics
+                from .package_reports import build_video_docx, build_video_excel
+
+                exp = args.export_dir
+                exp.mkdir(parents=True, exist_ok=True)
+                for src_n, dst_n in (
+                    ("spatial_heatmap.png", "02_Spatial_Heatmap.png"),
+                    ("trajectory.png", "03_Swimming_Trajectory.png"),
+                    ("velocity_plot.png", "04_Swimming_Speed.png"),
+                    ("zone_occupancy.png", "05_Zone_Occupancy.png"),
+                    ("behavior_dashboard.png", "06_Behavior_Dashboard.png"),
+                    ("behavior_over_time.png", "10_Behavior_Over_Time.png"),
+                    ("zone_occupancy_timeline.png", "11_Zone_Occupancy_Timeline.png"),
+                    ("freezing_events_timeline.png", "12_Freezing_Events_Timeline.png"),
+                    ("first_zone_entry.png", "13_First_Zone_Entry.png"),
+                    ("freezing_by_zone.png", "14_Freezing_By_Zone.png"),
+                    ("normalized_depth_over_time.png", "15_Normalized_Depth_Over_Time.png"),
+                    ("qc_contact_sheet.png", "16_QC_Contact_Sheet.png"),
+                    ("quality_summary.md", "17_Quality_Summary.md"),
+                ):
+                    src_f = args.attempt_dir / src_n
+                    dst_f = exp / dst_n
+                    if src_f.is_file():
+                        if dst_f.exists():
+                            dst_f.unlink()
+                        try:
+                            os.link(src_f, dst_f)
+                        except OSError:
+                            shutil.copy2(src_f, dst_f)
+                import csv as _csv
+                meta = json.loads((args.attempt_dir / "run_metadata.json").read_text(encoding="utf-8"))
+                qc = json.loads((args.attempt_dir / "quality_report.json").read_text(encoding="utf-8"))
+                ev = json.loads((args.attempt_dir / "events.json").read_text(encoding="utf-8"))
+                tw = json.loads((args.attempt_dir / "temporal_windows.json").read_text(encoding="utf-8")).get("temporal_windows")
+                zv = json.loads((args.attempt_dir / "zone_visits.json").read_text(encoding="utf-8")).get("zone_visits")
+                qcd = json.loads((args.attempt_dir / "qc_details.json").read_text(encoding="utf-8"))
+                with (args.attempt_dir / "trajectory.csv").open(newline="", encoding="utf-8") as fh:
+                    rows = list(_csv.DictReader(fh))
+                warmup = int(qc.get("warmup_frames_excluded", 60))
+                extra = _summarize_csv_metrics(rows, warmup, out["metrics"], qc)
+                vid_rec = {
+                    "dose_label": exp.parent.name,
+                    "video_id": args.video_id or exp.name,
+                    "filename": Path(meta["input_path"]).name,
+                    "sha256": "",
+                    "width": int(meta["frame_width_px"]),
+                    "height": int(meta["frame_height_px"]),
+                    "divider_y": int(meta["zone_divider_y_px"]),
+                    "fps": float(meta["fps"]),
+                    "decoded_frames": int(meta["decoded_frame_count"]),
+                    "duration_s": float(rows[-1]["timestamp_seconds"]) if rows else 0.0,
+                    "warmup_frames": warmup,
+                    "metrics": out["metrics"],
+                    "quality": qc,
+                    "events": ev,
+                    "temporal_windows": tw,
+                    "zone_visits": zv,
+                    "qc_details": qcd,
+                    "rows": rows,
+                    "export_dir": exp,
+                    **extra,
+                }
+                build_video_docx(vid_rec, exp / "08_Video_Report.docx")
+                build_video_excel(vid_rec, exp / "09_Video_Metrics.xlsx")
+            print(json.dumps({"refreshed_figures": out["figures"]}, indent=2))
+            return 0
         project = FishPhDProject.open(args.project)
         if args.command == "status":
             payload = project.status()

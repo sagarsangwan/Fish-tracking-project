@@ -53,6 +53,22 @@ def load_dose_video_records(
         meta = json.loads((attempt_dir / "run_metadata.json").read_text(encoding="utf-8"))
         qc = json.loads((attempt_dir / "quality_report.json").read_text(encoding="utf-8"))
         metrics = json.loads((attempt_dir / "metrics.json").read_text(encoding="utf-8"))
+        ev_file = attempt_dir / "events.json"
+        tw_file = attempt_dir / "temporal_windows.json"
+        zv_file = attempt_dir / "zone_visits.json"
+        qcd_file = attempt_dir / "qc_details.json"
+        events = json.loads(ev_file.read_text(encoding="utf-8")) if ev_file.is_file() else None
+        temporal_windows = (
+            json.loads(tw_file.read_text(encoding="utf-8")).get("temporal_windows")
+            if tw_file.is_file()
+            else None
+        )
+        zone_visits = (
+            json.loads(zv_file.read_text(encoding="utf-8")).get("zone_visits")
+            if zv_file.is_file()
+            else None
+        )
+        qc_details = json.loads(qcd_file.read_text(encoding="utf-8")) if qcd_file.is_file() else None
         with csv_path.open(newline="", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
 
@@ -106,6 +122,10 @@ def load_dose_video_records(
                 "low_all_s": low_all_s,
                 "metrics": metrics,
                 "quality": qc,
+                "events": events,
+                "temporal_windows": temporal_windows,
+                "zone_visits": zone_visits,
+                "qc_details": qc_details,
                 "rows": rows,
                 "attempt_dir": attempt_dir,
                 "export_dir": export_dose_dir / video_id,
@@ -149,12 +169,14 @@ def build_video_excel(video: dict[str, Any], output_path: Path) -> Path:
         "Timestamp (s)",
         "Centroid X (px)",
         "Centroid Y (px)",
-        "Zone",
+        "Raw Zone",
         "Velocity (px/s)",
         "Detection status",
         "QC warnings",
         "Interval dt (s)",
         "Movement state",
+        "Stable Zone",
+        "Normalized Depth (%)",
     ]
     ws_frames.append(f_headers)
     for col_idx in range(1, len(f_headers) + 1):
@@ -174,6 +196,9 @@ def build_video_excel(video: dict[str, Any], output_path: Path) -> Path:
         y_val = float(r["y"]) if r["y"] else None
         zone = r["zone"] or "UNKNOWN"
         vel = float(r["speed"]) if r["speed"] else None
+        stable_zone = r.get("stable_zone") or "NOT AVAILABLE"
+        nd_raw = r.get("normalized_depth_percent")
+        nd_val = float(nd_raw) if nd_raw not in (None, "") else (round(100.0 * y_val / video["height"], 4) if y_val is not None and video["height"] > 0 else None)
         cand_count = int(r.get("candidate_count") or 0)
 
         warns: list[str] = []
@@ -201,11 +226,11 @@ def build_video_excel(video: dict[str, Any], output_path: Path) -> Path:
             else:
                 move_state = "MODERATE"
 
-        ws_frames.append([frame_num, ts, x_val, y_val, zone, vel, status, warn_str, dt_val, move_state])
+        ws_frames.append([frame_num, ts, x_val, y_val, zone, vel, status, warn_str, dt_val, move_state, stable_zone, nd_val])
         total_rows += 1
 
     ws_frames.freeze_panes = "A2"
-    for c_i, w in enumerate((13, 14, 14, 14, 11, 14, 16, 26, 13, 18), start=1):
+    for c_i, w in enumerate((13, 14, 14, 14, 11, 14, 16, 26, 13, 18, 15, 20), start=1):
         ws_frames.column_dimensions[get_column_letter(c_i)].width = w
 
     # Sheet 1 — BEHAVIORAL SUMMARY
@@ -233,21 +258,43 @@ def build_video_excel(video: dict[str, Any], output_path: Path) -> Path:
     m = video["metrics"]
     q = video["quality"]
 
+    ev = video.get("events")
+    fe = ev.get("first_entries", {}) if ev else {}
+    zvs = ev.get("zone_visit_summary", {}) if ev else {}
+    fs = ev.get("freezing_summary", {}) if ev else {}
+    tw = video.get("temporal_windows")
+    zv = video.get("zone_visits")
+    qcd = video.get("qc_details")
+
+    def _entry_display(entry: dict[str, Any]) -> Any:
+        if not entry:
+            return "NOT AVAILABLE (Legacy)"
+        return entry["timestamp_s"] if entry.get("timestamp_s") is not None else entry.get("status", "UNKNOWN")
+
     sum_rows = [
-        ("Latency to Enter Top Zone (seconds)", m["latency_to_designated_zone"]["value"], "s", "UNVALIDATED_CANDIDATE", "0.000"),
+        ("Latency to Enter Top Zone (First Observed)", m["latency_to_designated_zone"]["value"], "s", "UNVALIDATED_CANDIDATE", "0.000"),
         ("Time Spent on Top (seconds)", f'=SUMIFS({fr_dt},{fr_stat},"DETECTED",{fr_zone},"TOP")', "s", "UNVALIDATED_CANDIDATE", "0.000"),
         ("Time Spent on Bottom (seconds)", f'=SUMIFS({fr_dt},{fr_stat},"DETECTED",{fr_zone},"BOTTOM")', "s", "UNVALIDATED_CANDIDATE", "0.000"),
         ("Top Occupancy (%)", "=100*B6/(B6+B7)", "%", "UNVALIDATED_CANDIDATE", "0.00"),
         ("Bottom Occupancy (%)", "=100*B7/(B6+B7)", "%", "UNVALIDATED_CANDIDATE", "0.00"),
-        ("Zone Transitions", m["zone_transitions"]["value"], "count", "UNVALIDATED_CANDIDATE", "0"),
-        ("Low-Movement Duration (seconds)", m["low_movement_total_duration"]["value"], "s", "UNVALIDATED_CANDIDATE (bouts >=0.5s, <15 px/s)", "0.000"),
+        ("Zone Transitions (Raw 1-frame Switches)", m["zone_transitions"]["value"], "count", "UNVALIDATED_CANDIDATE (Raw)", "0"),
+        ("Low-Movement Duration (seconds)", m["low_movement_total_duration"]["value"], "s", "PROVISIONAL LOW-MOVEMENT / FREEZING PROXY", "0.000"),
         ("Low-Movement Duration in Top (seconds)", f'=SUMIFS({fr_dt},{fr_stat},"DETECTED",{fr_zone},"TOP",{fr_move},"LOW_MOVEMENT")', "s", "PROVISIONAL_UNVALIDATED (all <15 px/s intervals)", "0.000"),
         ("Low-Movement Duration in Bottom (seconds)", f'=SUMIFS({fr_dt},{fr_stat},"DETECTED",{fr_zone},"BOTTOM",{fr_move},"LOW_MOVEMENT")', "s", "PROVISIONAL_UNVALIDATED (all <15 px/s intervals)", "0.000"),
-        ("Freezing Zone", "Provisional: definition unconfirmed (see TOP/BOTTOM low-movement rows)", "pending", "NOT_ESTABLISHED_UNVALIDATED", "@"),
+        ("Freezing Zone", "Provisional: see Behavioral Events & Freezing Statistics", "pending", "PROVISIONAL_UNVALIDATED_PROXY", "@"),
         ("Mean Swimming Speed", m["mean_swimming_speed"]["value"], "px/s", "UNVALIDATED_CANDIDATE", "0.00"),
         ("Total Tracked Distance", m["total_tracked_distance"]["value"], "px", "UNVALIDATED_CANDIDATE", "#,##0.00"),
         ("Tracking Coverage (%)", f'=100*COUNTIFS({fr_stat},"DETECTED")/(COUNTIFS({fr_stat},"DETECTED")+COUNTIFS({fr_stat},"MISSING"))', "%", "SOFTWARE_QC_METRIC", "0.00"),
         ("Quality-Control Status", q["status"], "status", "SOFTWARE_QC_METRIC", "@"),
+        ("First Observed TOP (s)", _entry_display(fe.get("first_observed_top")) if ev else "NOT AVAILABLE (Legacy)", "s", "UNVALIDATED_CANDIDATE", "0.000"),
+        ("First Observed BOTTOM (s)", _entry_display(fe.get("first_observed_bottom")) if ev else "NOT AVAILABLE (Legacy)", "s", "UNVALIDATED_CANDIDATE", "0.000"),
+        ("First Genuine TOP Entry (BOTTOM -> TOP) (s)", _entry_display(fe.get("first_bottom_to_top_crossing")) if ev else "NOT AVAILABLE (Legacy)", "s", "UNVALIDATED_CANDIDATE (Hysteresis + Dwell)", "0.000"),
+        ("First Genuine BOTTOM Entry (TOP -> BOTTOM) (s)", _entry_display(fe.get("first_top_to_bottom_crossing")) if ev else "NOT AVAILABLE (Legacy)", "s", "UNVALIDATED_CANDIDATE (Hysteresis + Dwell)", "0.000"),
+        ("Reliable Zone Transitions (Hysteresis + Dwell)", zvs.get("reliable_transitions") if ev else "NOT AVAILABLE (Legacy)", "count", "UNVALIDATED_CANDIDATE (Stabilized)", "0"),
+        ("Low-Movement Qualifying Bouts (count)", fs.get("bout_count") if ev else "NOT AVAILABLE (Legacy)", "count", "PROVISIONAL LOW-MOVEMENT / FREEZING PROXY", "0"),
+        ("Mean Low-Movement Bout Duration (s)", fs.get("mean_bout_duration_s") if ev else "NOT AVAILABLE (Legacy)", "s", "PROVISIONAL LOW-MOVEMENT / FREEZING PROXY", "0.000"),
+        ("Longest Low-Movement Bout (s)", fs.get("max_bout_duration_s") if ev else "NOT AVAILABLE (Legacy)", "s", "PROVISIONAL LOW-MOVEMENT / FREEZING PROXY", "0.000"),
+        ("Max Tracking Gap Duration (s)", qcd.get("max_tracking_gap_s") if qcd else "NOT AVAILABLE (Legacy)", "s", "SOFTWARE_QC_METRIC", "0.000"),
     ]
     for offset, (label, val, unit, vstat, nfmt) in enumerate(sum_rows):
         r = 5 + offset
@@ -339,7 +386,175 @@ def build_video_excel(video: dict[str, Any], output_path: Path) -> Path:
     ws_m.column_dimensions["A"].width = 28
     ws_m.column_dimensions["B"].width = 100
 
-    wb._sheets = [ws_sum, ws_frames, ws_charts, ws_m]
+    # --- 5 New Editable Worksheets ---
+    # 1. Behavioral Events
+    ws_be = wb.create_sheet(title="Behavioral Events")
+    ws_be["A1"] = f"Behavioral Events & Event Timeline — {video['dose_label']} {video['video_id']}"
+    ws_be["A1"].font = st["title_font"]
+    for ci, h in enumerate(["Event Type", "Event ID / Label", "Start (s)", "End (s)", "Duration (s)", "Zone / Status", "Notes / Validation"], start=1):
+        c = ws_be.cell(row=3, column=ci, value=h)
+        c.fill = st["header_fill"]
+        c.font = st["header_font"]
+        c.border = st["border"]
+    r_be = 4
+    if ev:
+        for lbl, key in (
+            ("FIRST OBSERVED TOP", "first_observed_top"),
+            ("FIRST OBSERVED BOTTOM", "first_observed_bottom"),
+            ("FIRST BOTTOM-TO-TOP CROSSING", "first_bottom_to_top_crossing"),
+            ("FIRST TOP-TO-BOTTOM CROSSING", "first_top_to_bottom_crossing"),
+        ):
+            info = fe.get(key, {})
+            ts_v = info.get("timestamp_s")
+            for ci, val in enumerate([lbl, key, ts_v if ts_v is not None else info.get("status", "UNKNOWN"), ts_v, 0.0, info.get("status", ""), f"Initial zone: {fe.get('initial_stable_zone', 'UNKNOWN')}"], start=1):
+                c = ws_be.cell(row=r_be, column=ci, value=val)
+                c.border = st["border"]
+            r_be += 1
+        for b in ev.get("freezing_events", []):
+            for ci, val in enumerate(["LOW_MOVEMENT_BOUT", f"Bout_{b['event_id']}", b["start_timestamp_s"], b["end_timestamp_s"], b["duration_s"], f"{b['predominant_zone']} (onset:{b['zone_at_onset']})", b["validation_label"]], start=1):
+                c = ws_be.cell(row=r_be, column=ci, value=val)
+                c.border = st["border"]
+            r_be += 1
+    else:
+        ws_be.cell(row=4, column=1, value="NOT AVAILABLE (Legacy / Unrefreshed Run)").border = st["border"]
+    for ci, w in enumerate((30, 22, 14, 14, 14, 24, 42), start=1):
+        ws_be.column_dimensions[get_column_letter(ci)].width = w
+
+    # 2. Temporal Windows
+    ws_tw = wb.create_sheet(title="Temporal Windows")
+    ws_tw["A1"] = "Temporal Behavior Analysis (Configurable Time Windows)"
+    ws_tw["A1"].font = st["title_font"]
+    tw_headers = ["Window", "Start (s)", "End (s)", "TOP Occupancy (%)", "BOTTOM Occupancy (%)", "Mean Speed (px/s)", "Distance (px)", "Low-Move Proxy (s)", "Reliable Entries", "Coverage (%)"]
+    for ci, h in enumerate(tw_headers, start=1):
+        c = ws_tw.cell(row=3, column=ci, value=h)
+        c.fill = st["header_fill"]
+        c.font = st["header_font"]
+        c.border = st["border"]
+    if tw:
+        for idx_w, w in enumerate(tw, start=4):
+            vals = [f"W{w['window_index']} ({int(w['start_s'])}-{int(w['end_s'])}s)", w["start_s"], w["end_s"], w["top_occupancy_pct"], w["bottom_occupancy_pct"], w["mean_speed_px_s"], w["distance_px"], w["low_movement_duration_s"], w["zone_entries"], w["tracking_coverage_pct"]]
+            for ci, val in enumerate(vals, start=1):
+                c = ws_tw.cell(row=idx_w, column=ci, value=val)
+                c.border = st["border"]
+        last_tw = 3 + len(tw)
+        ch_tw = BarChart()
+        ch_tw.title = "Windowed TOP vs BOTTOM Occupancy (%)"
+        ch_tw.y_axis.title = "%"
+        ch_tw.add_data(Reference(ws_tw, min_col=4, max_col=5, min_row=3, max_row=last_tw), titles_from_data=True)
+        ch_tw.set_categories(Reference(ws_tw, min_col=1, min_row=4, max_row=last_tw))
+        ch_tw.width = 16
+        ch_tw.height = 7.5
+        ws_tw.add_chart(ch_tw, f"A{last_tw + 2}")
+    else:
+        ws_tw.cell(row=4, column=1, value="NOT AVAILABLE (Legacy / Unrefreshed Run)").border = st["border"]
+    for ci, w in enumerate((16, 11, 11, 18, 19, 17, 15, 18, 16, 14), start=1):
+        ws_tw.column_dimensions[get_column_letter(ci)].width = w
+
+    # 3. Tracking QC
+    ws_qc = wb.create_sheet(title="Tracking QC")
+    ws_qc["A1"] = "Tracking Quality Control — Missing Intervals & Suspicious Jumps"
+    ws_qc["A1"].font = st["title_font"]
+    for ci, h in enumerate(["QC Metric / Interval Type", "Frames", "Start (s)", "End (s)", "Duration (s) / Value", "Notes"], start=1):
+        c = ws_qc.cell(row=3, column=ci, value=h)
+        c.fill = st["header_fill"]
+        c.font = st["header_font"]
+        c.border = st["border"]
+    r_qc = 4
+    if qcd:
+        for lbl, val, note in (
+            ("Detection Coverage (%)", round(q["detection_coverage"] * 100.0, 2), "Software QC metric (not ground-truth accuracy)"),
+            ("Missing Intervals Count", qcd["missing_interval_count"], f"Max gap: {qcd['max_tracking_gap_s']:.3f} s"),
+            ("Suspicious Centroid Jumps", qcd["suspicious_jump_count"], "Exceeds max jump fraction or speed threshold"),
+            ("Multi-Candidate Frames", qcd["multi_candidate_frame_count"], "Frames with >1 contour above min area"),
+        ):
+            for ci, vv in enumerate([lbl, "-", "-", "-", val, note], start=1):
+                ws_qc.cell(row=r_qc, column=ci, value=vv).border = st["border"]
+            r_qc += 1
+        for inv in qcd.get("invalid_measurement_intervals", []):
+            for ci, vv in enumerate([inv["type"], f"{inv['start_frame']}-{inv['end_frame']}", inv["start_timestamp_s"], inv["end_timestamp_s"], inv["duration_s"], f"dx={inv.get('displacement_px', '')}"], start=1):
+                ws_qc.cell(row=r_qc, column=ci, value=vv).border = st["border"]
+            r_qc += 1
+    else:
+        ws_qc.cell(row=4, column=1, value="NOT AVAILABLE (Legacy / Unrefreshed Run)").border = st["border"]
+    for ci, w in enumerate((28, 16, 12, 12, 18, 44), start=1):
+        ws_qc.column_dimensions[get_column_letter(ci)].width = w
+
+    # 4. Zone Visit Statistics
+    ws_zv = wb.create_sheet(title="Zone Visit Statistics")
+    ws_zv["A1"] = "Stabilized Zone Visits (Hysteresis & Minimum Dwell Filtered)"
+    ws_zv["A1"].font = st["title_font"]
+    for ci, h in enumerate(["Visit ID", "Zone", "Entry Type", "Entry (s)", "Exit (s)", "Duration (s)", "Coverage", "Validity"], start=1):
+        c = ws_zv.cell(row=3, column=ci, value=h)
+        c.fill = st["header_fill"]
+        c.font = st["header_font"]
+        c.border = st["border"]
+    if zv is not None:
+        r_zv = 4
+        for v in zv:
+            for ci, vv in enumerate([v["visit_id"], v["zone"], v["entry_type"], v["entry_timestamp_s"], v["exit_timestamp_s"], v["duration_s"], round(v["detection_coverage"] * 100.0, 2), v["validity"]], start=1):
+                ws_zv.cell(row=r_zv, column=ci, value=vv).border = st["border"]
+            r_zv += 1
+        r_zv += 1
+        for lbl, val in (
+            ("TOP Visits Total", zvs.get("top_visits_total")),
+            ("TOP Crossings (from BOTTOM)", zvs.get("top_entries_from_opposite")),
+            ("Mean TOP Visit (s)", zvs.get("mean_top_visit_duration_s")),
+            ("Longest TOP Visit (s)", zvs.get("longest_top_visit_duration_s")),
+            ("BOTTOM Visits Total", zvs.get("bottom_visits_total")),
+            ("BOTTOM Crossings (from TOP)", zvs.get("bottom_entries_from_opposite")),
+            ("Mean BOTTOM Visit (s)", zvs.get("mean_bottom_visit_duration_s")),
+            ("Longest BOTTOM Visit (s)", zvs.get("longest_bottom_visit_duration_s")),
+        ):
+            ws_zv.cell(row=r_zv, column=1, value=lbl).border = st["border"]
+            ws_zv.cell(row=r_zv, column=2, value=val).border = st["border"]
+            r_zv += 1
+    else:
+        ws_zv.cell(row=4, column=1, value="NOT AVAILABLE (Legacy / Unrefreshed Run)").border = st["border"]
+    for ci, w in enumerate((16, 12, 24, 13, 13, 14, 12, 18), start=1):
+        ws_zv.column_dimensions[get_column_letter(ci)].width = w
+
+    # 5. Freezing Statistics
+    ws_frz = wb.create_sheet(title="Freezing Statistics")
+    ws_frz["A1"] = "PROVISIONAL LOW-MOVEMENT / FREEZING PROXY Statistics (Unvalidated)"
+    ws_frz["A1"].font = st["title_font"]
+    for ci, h in enumerate(["Summary Metric / Event ID", "Start (s)", "End (s)", "Duration (s)", "Onset Zone", "Predominant Zone", "Coverage", "QC / Status"], start=1):
+        c = ws_frz.cell(row=3, column=ci, value=h)
+        c.fill = st["header_fill"]
+        c.font = st["header_font"]
+        c.border = st["border"]
+    if ev:
+        summary_block = [
+            ("Total Low-Movement Duration (s)", None, None, fs.get("total_duration_s"), "-", "ALL", "-", fs.get("validation_label")),
+            ("Duration in TOP (s)", None, None, fs.get("duration_in_top_s"), "-", "TOP", "-", fs.get("validation_label")),
+            ("Duration in BOTTOM (s)", None, None, fs.get("duration_in_bottom_s"), "-", "BOTTOM", "-", fs.get("validation_label")),
+            ("Qualifying Bout Count", None, None, fs.get("bout_count"), "-", "ALL", "-", fs.get("validation_label")),
+            ("Mean Bout Duration (s)", None, None, fs.get("mean_bout_duration_s"), "-", "ALL", "-", fs.get("validation_label")),
+            ("Longest Bout Duration (s)", None, None, fs.get("max_bout_duration_s"), "-", "ALL", "-", fs.get("validation_label")),
+        ]
+        r_fz = 4
+        for row_vals in summary_block:
+            for ci, vv in enumerate(row_vals, start=1):
+                ws_frz.cell(row=r_fz, column=ci, value=vv).border = st["border"]
+            r_fz += 1
+        for b in ev.get("freezing_events", []):
+            for ci, vv in enumerate([f"Bout_{b['event_id']}", b["start_timestamp_s"], b["end_timestamp_s"], b["duration_s"], b["zone_at_onset"], b["predominant_zone"], round(b["valid_tracking_coverage"] * 100.0, 2), b["qc_status"]], start=1):
+                ws_frz.cell(row=r_fz, column=ci, value=vv).border = st["border"]
+            r_fz += 1
+        ch_fz = BarChart()
+        ch_fz.title = "Provisional Low-Movement Proxy by Zone (s)"
+        ch_fz.y_axis.title = "Seconds (s)"
+        ch_fz.add_data(Reference(ws_frz, min_col=4, max_col=4, min_row=5, max_row=6), titles_from_data=False)
+        ch_fz.set_categories(Reference(ws_frz, min_col=1, min_row=5, max_row=6))
+        ch_fz.legend = None
+        ch_fz.width = 14
+        ch_fz.height = 7.5
+        ws_frz.add_chart(ch_fz, "J3")
+    else:
+        ws_frz.cell(row=4, column=1, value="NOT AVAILABLE (Legacy / Unrefreshed Run)").border = st["border"]
+    for ci, w in enumerate((30, 12, 12, 14, 13, 17, 12, 36), start=1):
+        ws_frz.column_dimensions[get_column_letter(ci)].width = w
+
+    wb._sheets = [ws_sum, ws_frames, ws_charts, ws_m, ws_be, ws_tw, ws_qc, ws_zv, ws_frz]
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
     return output_path
@@ -444,47 +659,118 @@ def build_video_docx(video: dict[str, Any], output_path: Path) -> Path:
     doc.add_heading("3. Behavioral & QC Measurements", level=1)
     m = video["metrics"]
     q = video["quality"]
+    occ = m["zone_occupancy"]["value"] or {}
+    top_occ_pct = occ.get("TOP", 0.0) * 100.0
+    bot_occ_pct = occ.get("BOTTOM", 0.0) * 100.0
+    lat_val = m["latency_to_designated_zone"]["value"]
+    lat_str = (
+        f"{lat_val:.3f}"
+        if lat_val is not None
+        else ("Insufficient tracking" if video["detected_frames"] == 0 else "No entry in window")
+    )
+    mean_spd = m["mean_swimming_speed"]["value"]
+    mean_spd_str = f"{mean_spd:.2f}" if mean_spd is not None else "N/A"
+    ev = video.get("events")
+    fe = ev.get("first_entries", {}) if ev else {}
+    zvs = ev.get("zone_visit_summary", {}) if ev else {}
+    fs = ev.get("freezing_summary", {}) if ev else {}
+    qcd = video.get("qc_details")
+    tw = video.get("temporal_windows")
+    zv = video.get("zone_visits")
+
+    def _fmt_ev_ts(entry: dict[str, Any] | None) -> str:
+        if not ev or not entry:
+            return "NOT AVAILABLE"
+        if entry.get("timestamp_s") is not None:
+            return f"{entry['timestamp_s']:.3f} ({entry['status']})"
+        return str(entry.get("status", "UNKNOWN"))
+
     _add_doc_table(
         doc,
         ["Metric", "Value", "Unit", "Validation Status"],
         [
-            ["Latency to Enter Top Zone", f"{m['latency_to_designated_zone']['value']:.3f}", "s", "UNVALIDATED_CANDIDATE"],
+            ["First Observed TOP (Latency proxy)", _fmt_ev_ts(fe.get("first_observed_top")) if ev else lat_str, "s", "UNVALIDATED_CANDIDATE"],
+            ["First Observed BOTTOM", _fmt_ev_ts(fe.get("first_observed_bottom")), "s", "UNVALIDATED_CANDIDATE"],
+            ["First Genuine TOP Entry (BOTTOM -> TOP)", _fmt_ev_ts(fe.get("first_bottom_to_top_crossing")), "s", "UNVALIDATED_CANDIDATE (Hysteresis+Dwell)"],
+            ["First Genuine BOTTOM Entry (TOP -> BOTTOM)", _fmt_ev_ts(fe.get("first_top_to_bottom_crossing")), "s", "UNVALIDATED_CANDIDATE (Hysteresis+Dwell)"],
             ["Time Spent on Top", f"{video['top_s']:.2f}", "s", "UNVALIDATED_CANDIDATE"],
             ["Time Spent on Bottom", f"{video['bottom_s']:.2f}", "s", "UNVALIDATED_CANDIDATE"],
-            ["Top Occupancy", f"{m['zone_occupancy']['value']['TOP']*100:.2f}", "%", "UNVALIDATED_CANDIDATE"],
-            ["Bottom Occupancy", f"{m['zone_occupancy']['value']['BOTTOM']*100:.2f}", "%", "UNVALIDATED_CANDIDATE"],
-            ["Zone Transitions", str(m["zone_transitions"]["value"]), "count", "UNVALIDATED_CANDIDATE"],
-            ["Low-Movement Bouts (>=0.5 s, <15 px/s)", f"{m['low_movement_total_duration']['value']:.2f}", "s", "UNVALIDATED_CANDIDATE"],
+            ["Top Occupancy", f"{top_occ_pct:.2f}", "%", "UNVALIDATED_CANDIDATE"],
+            ["Bottom Occupancy", f"{bot_occ_pct:.2f}", "%", "UNVALIDATED_CANDIDATE"],
+            ["Zone Transitions (Raw 1-frame Switches)", str(m["zone_transitions"]["value"]), "count", "UNVALIDATED_CANDIDATE (Raw)"],
+            ["Reliable Zone Transitions (Hysteresis+Dwell)", str(zvs.get("reliable_transitions")) if ev else "NOT AVAILABLE", "count", "UNVALIDATED_CANDIDATE (Stabilized)"],
+            ["Low-Movement Bouts (>=0.5 s, <15 px/s)", f"{m['low_movement_total_duration']['value']:.2f}", "s", "PROVISIONAL LOW-MOVEMENT / FREEZING PROXY"],
+            ["Low-Movement Bout Count / Mean / Longest", f"{fs.get('bout_count')} / {fs.get('mean_bout_duration_s'):.2f}s / {fs.get('max_bout_duration_s'):.2f}s" if ev else "NOT AVAILABLE", "count / s", "PROVISIONAL LOW-MOVEMENT / FREEZING PROXY"],
             ["Low-Movement TOP (<15 px/s intervals)", f"{video['low_top_s']:.2f}", "s", "PROVISIONAL_UNVALIDATED"],
             ["Low-Movement BOTTOM (<15 px/s intervals)", f"{video['low_bottom_s']:.2f}", "s", "PROVISIONAL_UNVALIDATED"],
-            ["Mean Swimming Speed", f"{m['mean_swimming_speed']['value']:.2f}", "px/s", "UNVALIDATED_CANDIDATE"],
+            ["Mean Swimming Speed", mean_spd_str, "px/s", "UNVALIDATED_CANDIDATE"],
             ["Total Tracked Distance", f"{m['total_tracked_distance']['value']:.2f}", "px", "UNVALIDATED_CANDIDATE"],
             ["Tracking Detection Coverage", f"{q['detection_coverage']*100:.2f}", "%", "SOFTWARE_QC_METRIC"],
             ["Detected / Missing Scored Frames", f"{video['detected_frames']} / {video['missing_frames']}", "frames", "SOFTWARE_QC_METRIC"],
+            ["Max Tracking Gap Duration", f"{qcd.get('max_tracking_gap_s', 0.0):.3f}" if qcd else "NOT AVAILABLE", "s", "SOFTWARE_QC_METRIC"],
             ["Invalid Gap Intervals / Implausible Speeds / Jumps / Multi-Cand", f"{q['invalid_tracking_interval_count']} / {q['implausible_speed_interval_count']} / {q['sudden_jump_interval_count']} / {q['multi_candidate_frame_count']}", "count", "SOFTWARE_QC_METRIC"],
         ],
-        [2.5, 1.4, 0.7, 2.3],
+        [2.5, 1.5, 0.7, 2.2],
     )
 
-    doc.add_heading("4. Generated Figures", level=1)
-    vdir = video["export_dir"]
-    for idx, (fn, cap) in enumerate(
-        [
-            ("02_Spatial_Heatmap.png", f"{video['dose_label']} {video['video_id']} spatial detection density heatmap ({video['width']}x{video['height']} px, divider Y={video['divider_y']} px)."),
-            ("03_Swimming_Trajectory.png", f"{video['dose_label']} {video['video_id']} 2D swimming trajectory in cropped pixel coordinates."),
-            ("04_Swimming_Speed.png", f"{video['dose_label']} {video['video_id']} gap-aware swimming speed (px/s) over time (s)."),
-            ("05_Zone_Occupancy.png", f"{video['dose_label']} {video['video_id']} valid detected frame counts in TOP and BOTTOM zones."),
-            ("06_Behavior_Dashboard.png", f"{video['dose_label']} {video['video_id']} consolidated four-panel behavioral dashboard."),
-        ],
-        start=1,
-    ):
-        _add_doc_fig(doc, vdir / fn, idx, cap, 5.5)
+    doc.add_heading("4. Zone Visits, Temporal Windows & Provisional Freezing Events", level=1)
+    if ev and zv is not None:
+        doc.add_paragraph(
+            f"Stabilized Zone Visits: TOP visits = {zvs.get('top_visits_total')} "
+            f"(genuine entries from BOTTOM = {zvs.get('top_entries_from_opposite')}, "
+            f"mean = {zvs.get('mean_top_visit_duration_s') or 0.0:.2f}s, longest = {zvs.get('longest_top_visit_duration_s') or 0.0:.2f}s); "
+            f"BOTTOM visits = {zvs.get('bottom_visits_total')} "
+            f"(genuine entries from TOP = {zvs.get('bottom_entries_from_opposite')}, "
+            f"mean = {zvs.get('mean_bottom_visit_duration_s') or 0.0:.2f}s, longest = {zvs.get('longest_bottom_visit_duration_s') or 0.0:.2f}s)."
+        )
+        if tw:
+            _add_doc_table(
+                doc,
+                ["Window", "TOP (%)", "BOTTOM (%)", "Speed (px/s)", "Dist (px)", "Low-Mov (s)", "Entries", "Cov (%)"],
+                [
+                    [
+                        f"{int(w['start_s'])}-{int(w['end_s'])}s",
+                        f"{w['top_occupancy_pct']:.1f}" if w["top_occupancy_pct"] is not None else "N/A",
+                        f"{w['bottom_occupancy_pct']:.1f}" if w["bottom_occupancy_pct"] is not None else "N/A",
+                        f"{w['mean_speed_px_s']:.1f}" if w["mean_speed_px_s"] is not None else "N/A",
+                        f"{w['distance_px']:.0f}",
+                        f"{w['low_movement_duration_s']:.2f}",
+                        str(w["zone_entries"]),
+                        f"{w['tracking_coverage_pct']:.1f}",
+                    ]
+                    for w in tw[:24]
+                ],
+                [0.95, 0.75, 0.85, 0.9, 0.85, 0.85, 0.65, 0.75],
+            )
+    else:
+        doc.add_paragraph("Detailed zone visits, 30s temporal windows, and freezing event logs: NOT AVAILABLE (Legacy / Unrefreshed Run).")
 
-    doc.add_heading("5. Quality-Control Summary & Scientific Limitations", level=1)
+    doc.add_heading("5. Generated Figures", level=1)
+    vdir = video["export_dir"]
+    fig_idx = 1
+    for fn, cap in (
+        ("02_Spatial_Heatmap.png", f"{video['dose_label']} {video['video_id']} spatial detection density heatmap ({video['width']}x{video['height']} px, divider Y={video['divider_y']} px)."),
+        ("03_Swimming_Trajectory.png", f"{video['dose_label']} {video['video_id']} 2D swimming trajectory in cropped pixel coordinates."),
+        ("04_Swimming_Speed.png", f"{video['dose_label']} {video['video_id']} gap-aware swimming speed (px/s) over time (s)."),
+        ("05_Zone_Occupancy.png", f"{video['dose_label']} {video['video_id']} valid detected frame counts in TOP and BOTTOM zones."),
+        ("06_Behavior_Dashboard.png", f"{video['dose_label']} {video['video_id']} consolidated four-panel behavioral dashboard."),
+        ("10_Behavior_Over_Time.png", f"{video['dose_label']} {video['video_id']} 30s temporal window behavior profile."),
+        ("11_Zone_Occupancy_Timeline.png", f"{video['dose_label']} {video['video_id']} stabilized zone occupancy and crossing timeline."),
+        ("12_Freezing_Events_Timeline.png", f"{video['dose_label']} {video['video_id']} provisional low-movement / freezing proxy timeline (gaps excluded)."),
+        ("13_First_Zone_Entry.png", f"{video['dose_label']} {video['video_id']} first observed occupancy vs first genuine zone crossing."),
+        ("14_Freezing_By_Zone.png", f"{video['dose_label']} {video['video_id']} provisional low-movement duration and bouts by zone."),
+        ("15_Normalized_Depth_Over_Time.png", f"{video['dose_label']} {video['video_id']} normalized 2D vertical swimming depth (% of crop height)."),
+        ("16_QC_Contact_Sheet.png", f"{video['dose_label']} {video['video_id']} tracking QC inspection sheet."),
+    ):
+        if (vdir / fn).is_file():
+            _add_doc_fig(doc, vdir / fn, fig_idx, cap, 5.5)
+            fig_idx += 1
+
+    doc.add_heading("6. Quality-Control Summary & Scientific Limitations", level=1)
     doc.add_paragraph("QC Findings: " + ("; ".join(q["findings"]) if q["findings"] else "None."))
     doc.add_paragraph(
-        f"Observations: Valid detections spent {m['zone_occupancy']['value']['BOTTOM']*100:.2f}% of time in BOTTOM "
-        f"and {m['zone_occupancy']['value']['TOP']*100:.2f}% in TOP (mean speed {m['mean_swimming_speed']['value']:.2f} px/s). "
+        f"Observations: Valid detections spent {bot_occ_pct:.2f}% of time in BOTTOM "
+        f"and {top_occ_pct:.2f}% in TOP (mean speed {mean_spd_str} px/s). "
         "Limitations: Behavioral measurements are uncalibrated pixel-space proxies (UNVALIDATED_CANDIDATE); subject/tank "
         "metadata are absent; the half-height divider is a geometric rule and not evidence of tracking accuracy."
     )
@@ -567,14 +853,20 @@ def build_dose_summary_excel(
         (6, "Time Spent on Bottom", "s", "UNVALIDATED_CANDIDATE", [f'=SUMIFS({fr_d},{fr_v},{c}$3,{fr_s},"DETECTED",{fr_z},"BOTTOM")' for c in cols], "0.000"),
         (7, "Top Occupancy Percentage", "%", "UNVALIDATED_CANDIDATE", [f"=100*{c}5/({c}5+{c}6)" for c in cols], "0.00"),
         (8, "Bottom Occupancy Percentage", "%", "UNVALIDATED_CANDIDATE", [f"=100*{c}6/({c}5+{c}6)" for c in cols], "0.00"),
-        (9, "Zone Transitions", "count", "UNVALIDATED_CANDIDATE", [v["metrics"]["zone_transitions"]["value"] for v in videos], "0"),
-        (10, "Low-Movement Bouts (>=0.5s, <15px/s)", "s", "UNVALIDATED_CANDIDATE", [v["metrics"]["low_movement_total_duration"]["value"] for v in videos], "0.000"),
+        (9, "Zone Transitions (Raw 1-frame Switches)", "count", "UNVALIDATED_CANDIDATE (Raw)", [v["metrics"]["zone_transitions"]["value"] for v in videos], "0"),
+        (10, "Low-Movement Bouts (>=0.5s, <15px/s)", "s", "PROVISIONAL LOW-MOVEMENT / FREEZING PROXY", [v["metrics"]["low_movement_total_duration"]["value"] for v in videos], "0.000"),
         (11, "Low-Movement TOP (<15px/s intervals)", "s", "PROVISIONAL_UNVALIDATED", [f'=SUMIFS({fr_d},{fr_v},{c}$3,{fr_s},"DETECTED",{fr_z},"TOP",{fr_m},"LOW_MOVEMENT")' for c in cols], "0.000"),
         (12, "Low-Movement BOTTOM (<15px/s intervals)", "s", "PROVISIONAL_UNVALIDATED", [f'=SUMIFS({fr_d},{fr_v},{c}$3,{fr_s},"DETECTED",{fr_z},"BOTTOM",{fr_m},"LOW_MOVEMENT")' for c in cols], "0.000"),
         (13, "Mean Swimming Speed", "px/s", "UNVALIDATED_CANDIDATE", [v["metrics"]["mean_swimming_speed"]["value"] for v in videos], "0.00"),
         (14, "Total Tracked Distance", "px", "UNVALIDATED_CANDIDATE", [v["metrics"]["total_tracked_distance"]["value"] for v in videos], "#,##0.00"),
         (15, "Tracking Coverage (%)", "%", "SOFTWARE_QC_METRIC", [f'=100*COUNTIFS({fr_v},{c}$3,{fr_s},"DETECTED")/(COUNTIFS({fr_v},{c}$3,{fr_s},"DETECTED")+COUNTIFS({fr_v},{c}$3,{fr_s},"MISSING"))' for c in cols], "0.00"),
         (16, "Invalid Detections (Scored Frames)", "frames", "SOFTWARE_QC_METRIC", [f'=COUNTIFS({fr_v},{c}$3,{fr_s},"MISSING")' for c in cols], "0"),
+        (17, "Reliable Zone Transitions (Hysteresis+Dwell)", "count", "UNVALIDATED_CANDIDATE (Stabilized v2.0)", [v["events"]["zone_visit_summary"]["reliable_transitions"] if v.get("events") else "NOT AVAILABLE" for v in videos], "0"),
+        (18, "First Genuine TOP Crossing (B->T) (s)", "s", "UNVALIDATED_CANDIDATE (v2.0)", [v["events"]["first_entries"]["first_bottom_to_top_crossing"]["timestamp_s"] if (v.get("events") and v["events"]["first_entries"]["first_bottom_to_top_crossing"]["timestamp_s"] is not None) else ("NOT AVAILABLE" if not v.get("events") else v["events"]["first_entries"]["first_bottom_to_top_crossing"]["status"]) for v in videos], "0.000"),
+        (19, "First Genuine BOTTOM Crossing (T->B) (s)", "s", "UNVALIDATED_CANDIDATE (v2.0)", [v["events"]["first_entries"]["first_top_to_bottom_crossing"]["timestamp_s"] if (v.get("events") and v["events"]["first_entries"]["first_top_to_bottom_crossing"]["timestamp_s"] is not None) else ("NOT AVAILABLE" if not v.get("events") else v["events"]["first_entries"]["first_top_to_bottom_crossing"]["status"]) for v in videos], "0.000"),
+        (20, "Qualifying Freezing Proxy Bouts", "count", "PROVISIONAL LOW-MOVEMENT / FREEZING PROXY", [v["events"]["freezing_summary"]["bout_count"] if v.get("events") else "NOT AVAILABLE" for v in videos], "0"),
+        (21, "Longest Freezing Proxy Bout (s)", "s", "PROVISIONAL LOW-MOVEMENT / FREEZING PROXY", [v["events"]["freezing_summary"]["max_bout_duration_s"] if v.get("events") else "NOT AVAILABLE" for v in videos], "0.000"),
+        (22, "Max Tracking Gap (s)", "s", "SOFTWARE_QC_METRIC (v2.0)", [v["qc_details"]["max_tracking_gap_s"] if v.get("qc_details") else "NOT AVAILABLE" for v in videos], "0.000"),
     ]
     for r_i, lbl, unit, vstat, vals, fmt in rows_spec:
         ws_vid.cell(row=r_i, column=1, value=lbl).font = st["bold_font"]
@@ -604,13 +896,22 @@ def build_dose_summary_excel(
     last_vcol = get_column_letter(1 + len(videos))
     unit_col = get_column_letter(2 + len(videos))
     stat_col = get_column_letter(3 + len(videos))
-    for offset, src_r in enumerate(range(4, 17)):
+    for offset, src_r in enumerate(range(4, 23)):
         r = 4 + offset
+        rng_ref = f"'Video-by-Video Comparison'!B{src_r}:{last_vcol}{src_r}"
         ws_sum.cell(row=r, column=1, value=f"='Video-by-Video Comparison'!A{src_r}").border = st["border"]
-        ws_sum.cell(row=r, column=2, value=f"=AVERAGE('Video-by-Video Comparison'!B{src_r}:{last_vcol}{src_r})").border = st["border"]
-        ws_sum.cell(row=r, column=3, value=f"=MEDIAN('Video-by-Video Comparison'!B{src_r}:{last_vcol}{src_r})").border = st["border"]
-        ws_sum.cell(row=r, column=4, value=f"=MIN('Video-by-Video Comparison'!B{src_r}:{last_vcol}{src_r})").border = st["border"]
-        ws_sum.cell(row=r, column=5, value=f"=MAX('Video-by-Video Comparison'!B{src_r}:{last_vcol}{src_r})").border = st["border"]
+        if src_r >= 17:
+            # Never mix legacy/unavailable runs with recalculated v2.0 metrics
+            n_req = len(videos)
+            ws_sum.cell(row=r, column=2, value=f'=IF(COUNT({rng_ref})<{n_req},"NOT AVAILABLE",AVERAGE({rng_ref}))').border = st["border"]
+            ws_sum.cell(row=r, column=3, value=f'=IF(COUNT({rng_ref})<{n_req},"NOT AVAILABLE",MEDIAN({rng_ref}))').border = st["border"]
+            ws_sum.cell(row=r, column=4, value=f'=IF(COUNT({rng_ref})<{n_req},"NOT AVAILABLE",MIN({rng_ref}))').border = st["border"]
+            ws_sum.cell(row=r, column=5, value=f'=IF(COUNT({rng_ref})<{n_req},"NOT AVAILABLE",MAX({rng_ref}))').border = st["border"]
+        else:
+            ws_sum.cell(row=r, column=2, value=f"=AVERAGE({rng_ref})").border = st["border"]
+            ws_sum.cell(row=r, column=3, value=f"=MEDIAN({rng_ref})").border = st["border"]
+            ws_sum.cell(row=r, column=4, value=f"=MIN({rng_ref})").border = st["border"]
+            ws_sum.cell(row=r, column=5, value=f"=MAX({rng_ref})").border = st["border"]
         ws_sum.cell(row=r, column=6, value=f"='Video-by-Video Comparison'!{unit_col}{src_r}").border = st["border"]
         ws_sum.cell(row=r, column=7, value=f"='Video-by-Video Comparison'!{stat_col}{src_r}").border = st["border"]
         for ci in range(2, 6):
@@ -732,8 +1033,10 @@ def build_dose_research_docx(
             ["Time on Bottom", *[f"{v['bottom_s']:.2f}" for v in videos], "s", "UNVALIDATED_CANDIDATE"],
             ["Top Occupancy", *[f"{v['metrics']['zone_occupancy']['value']['TOP']*100:.2f}" for v in videos], "%", "UNVALIDATED_CANDIDATE"],
             ["Bottom Occupancy", *[f"{v['metrics']['zone_occupancy']['value']['BOTTOM']*100:.2f}" for v in videos], "%", "UNVALIDATED_CANDIDATE"],
-            ["Zone Transitions", *[str(v["metrics"]["zone_transitions"]["value"]) for v in videos], "count", "UNVALIDATED_CANDIDATE"],
-            ["Low-Mov Bouts (>=0.5s)", *[f"{v['metrics']['low_movement_total_duration']['value']:.2f}" for v in videos], "s", "UNVALIDATED_CANDIDATE"],
+            ["Zone Transitions (Raw Switches)", *[str(v["metrics"]["zone_transitions"]["value"]) for v in videos], "count", "UNVALIDATED_CANDIDATE (Raw)"],
+            ["Reliable Transitions (Hysteresis+Dwell)", *[str(v["events"]["zone_visit_summary"]["reliable_transitions"]) if v.get("events") else "NOT AVAILABLE" for v in videos], "count", "UNVALIDATED_CANDIDATE (v2.0)"],
+            ["First Genuine TOP Crossing (B->T)", *[f"{v['events']['first_entries']['first_bottom_to_top_crossing']['timestamp_s']:.2f}" if (v.get("events") and v["events"]["first_entries"]["first_bottom_to_top_crossing"]["timestamp_s"] is not None) else ("NOT AVAILABLE" if not v.get("events") else str(v["events"]["first_entries"]["first_bottom_to_top_crossing"]["status"])) for v in videos], "s", "UNVALIDATED_CANDIDATE (v2.0)"],
+            ["Low-Mov Bouts (>=0.5s)", *[f"{v['metrics']['low_movement_total_duration']['value']:.2f}" for v in videos], "s", "PROVISIONAL_UNVALIDATED"],
             ["Low-Mov TOP (<15px/s)", *[f"{v['low_top_s']:.2f}" for v in videos], "s", "PROVISIONAL_UNVALIDATED"],
             ["Low-Mov BOTTOM (<15px/s)", *[f"{v['low_bottom_s']:.2f}" for v in videos], "s", "PROVISIONAL_UNVALIDATED"],
             ["Mean Speed", *[f"{v['metrics']['mean_swimming_speed']['value']:.2f}" for v in videos], "px/s", "UNVALIDATED_CANDIDATE"],

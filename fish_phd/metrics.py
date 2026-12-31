@@ -5,6 +5,8 @@ import statistics
 from dataclasses import asdict, dataclass
 from typing import Any, Iterable
 
+from .behavioral_events import compute_behavioral_events
+
 
 @dataclass(frozen=True)
 class MetricParameters:
@@ -15,6 +17,14 @@ class MetricParameters:
     calibration_pixels_per_unit: float | None = None
     calibration_unit: str = "cm"
     latency_target_zone: str = "Top"
+    zone_hysteresis_fraction: float = 0.025
+    zone_hysteresis_px: float | None = None
+    minimum_zone_dwell_seconds: float = 0.25
+    max_transition_gap_seconds: float = 1.0
+    max_centroid_jump_fraction: float = 0.40
+    implausible_speed_threshold: float = 5000.0
+    temporal_window_seconds: float = 30.0
+    divider_y_px: float | None = None
 
 
 def _metric(
@@ -219,11 +229,40 @@ def compute_video_metrics(
         )
         if duration + 1e-12 >= params.minimum_bout_seconds
     ]
-    shared_parameters = {**asdict(params), **(context_parameters or {})}
+    shared_parameters = {
+        **asdict(params),
+        "metric_definition_version": "2.0-event-qc",
+        **(context_parameters or {}),
+    }
     speed_denominator = f"{len(speeds)} adjacent valid detection intervals"
     coordinate_denominator = (
         f"{len(valid_rows)} detected frames of {total_frames} scoring-eligible frames"
     )
+    divider_y = (
+        float(params.divider_y_px)
+        if params.divider_y_px is not None
+        else float((context_parameters or {}).get("zone_divider_y_px") or (frame_height // 2))
+    )
+    events_payload = compute_behavioral_events(
+        trajectory,
+        fps=fps,
+        frame_width=frame_width,
+        frame_height=frame_height,
+        divider_y=divider_y,
+        hysteresis_px=params.zone_hysteresis_px,
+        hysteresis_fraction=params.zone_hysteresis_fraction,
+        minimum_dwell_seconds=params.minimum_zone_dwell_seconds,
+        max_transition_gap_seconds=params.max_transition_gap_seconds,
+        max_centroid_jump_fraction=params.max_centroid_jump_fraction,
+        implausible_speed_threshold=params.implausible_speed_threshold,
+        low_speed_threshold=params.low_speed_threshold,
+        minimum_bout_seconds=params.minimum_bout_seconds,
+        temporal_window_seconds=params.temporal_window_seconds,
+    )
+    fe = events_payload["first_entries"]
+    zvs = events_payload["zone_visit_summary"]
+    fs = events_payload["freezing_summary"]
+    qc_det = events_payload["qc_details"]
 
     result = {
         "total_tracked_distance": _metric(
@@ -266,10 +305,64 @@ def compute_video_metrics(
         ),
         "zone_transitions": _metric(
             transitions,
-            definition="Named-zone changes between adjacent frames with valid detections.",
+            definition="Raw frame-to-frame named-zone switches across consecutive valid frames (unfiltered for boundary hysteresis or dwell).",
             unit="count",
             parameters=shared_parameters,
             denominator=speed_denominator,
+            quality=quality,
+            calibration=calibration,
+        ),
+        "raw_zone_transitions": _metric(
+            transitions,
+            definition="Alias for raw frame-to-frame named-zone switches across consecutive valid frames (unfiltered).",
+            unit="count",
+            parameters=shared_parameters,
+            denominator=speed_denominator,
+            quality=quality,
+            calibration=calibration,
+        ),
+        "reliable_zone_transitions": _metric(
+            zvs["reliable_transitions"],
+            definition="Hysteresis- and minimum-dwell-filtered zone crossings between TOP and BOTTOM excluding missing gaps and implausible centroid jumps.",
+            unit="count",
+            parameters=shared_parameters,
+            denominator=speed_denominator,
+            quality=quality,
+            calibration=calibration,
+        ),
+        "first_observed_top": _metric(
+            fe["first_observed_top"]["timestamp_s"],
+            definition="Timestamp of first valid TOP detection (initial occupancy or subsequent appearance).",
+            unit="s",
+            parameters=shared_parameters,
+            denominator=coordinate_denominator,
+            quality=quality,
+            calibration=calibration,
+        ),
+        "first_observed_bottom": _metric(
+            fe["first_observed_bottom"]["timestamp_s"],
+            definition="Timestamp of first valid BOTTOM detection (initial occupancy or subsequent appearance).",
+            unit="s",
+            parameters=shared_parameters,
+            denominator=coordinate_denominator,
+            quality=quality,
+            calibration=calibration,
+        ),
+        "first_bottom_to_top_crossing": _metric(
+            fe["first_bottom_to_top_crossing"]["timestamp_s"],
+            definition="Timestamp of first dwell-verified entry into TOP from an established BOTTOM visit (excludes initial TOP occupancy).",
+            unit="s",
+            parameters=shared_parameters,
+            denominator=coordinate_denominator,
+            quality=quality,
+            calibration=calibration,
+        ),
+        "first_top_to_bottom_crossing": _metric(
+            fe["first_top_to_bottom_crossing"]["timestamp_s"],
+            definition="Timestamp of first dwell-verified entry into BOTTOM from an established TOP visit (excludes initial BOTTOM occupancy).",
+            unit="s",
+            parameters=shared_parameters,
+            denominator=coordinate_denominator,
             quality=quality,
             calibration=calibration,
         ),
@@ -284,21 +377,43 @@ def compute_video_metrics(
         ),
         "low_movement_bouts": _metric(
             len(low_durations),
-            definition="Count of contiguous adjacent-valid intervals below the configured speed threshold and minimum duration.",
+            definition="Count of contiguous adjacent-valid intervals below the configured speed threshold and minimum duration (PROVISIONAL LOW-MOVEMENT / FREEZING PROXY).",
             unit="count",
             parameters=shared_parameters,
             denominator=speed_denominator,
             quality=quality,
             calibration=calibration,
+            validation="PROVISIONAL_UNVALIDATED_PROXY",
         ),
         "low_movement_total_duration": _metric(
             round(sum(low_durations), 6),
-            definition="Sum of durations of qualifying low-movement bouts.",
+            definition="Sum of durations of qualifying low-movement bouts (PROVISIONAL LOW-MOVEMENT / FREEZING PROXY).",
             unit="s",
             parameters=shared_parameters,
             denominator=speed_denominator,
             quality=quality,
             calibration=calibration,
+            validation="PROVISIONAL_UNVALIDATED_PROXY",
+        ),
+        "low_movement_mean_bout_duration": _metric(
+            fs["mean_bout_duration_s"],
+            definition="Mean duration of qualifying provisional low-movement bouts.",
+            unit="s",
+            parameters=shared_parameters,
+            denominator=speed_denominator,
+            quality=quality,
+            calibration=calibration,
+            validation="PROVISIONAL_UNVALIDATED_PROXY",
+        ),
+        "low_movement_max_bout_duration": _metric(
+            fs["max_bout_duration_s"],
+            definition="Maximum duration among qualifying provisional low-movement bouts.",
+            unit="s",
+            parameters=shared_parameters,
+            denominator=speed_denominator,
+            quality=quality,
+            calibration=calibration,
+            validation="PROVISIONAL_UNVALIDATED_PROXY",
         ),
         "high_speed_bouts": _metric(
             len(high_durations),
@@ -341,6 +456,16 @@ def compute_video_metrics(
             invalid_runs,
             definition="Count of contiguous runs without a valid centroid detection among scoring-eligible frames.",
             unit="count",
+            parameters=shared_parameters,
+            denominator=f"{total_frames} scoring-eligible frames",
+            quality=quality,
+            calibration=calibration,
+            validation="SOFTWARE_QC_METRIC",
+        ),
+        "max_tracking_gap_seconds": _metric(
+            qc_det["max_tracking_gap_s"],
+            definition="Longest contiguous missing-detection interval duration across scored frames.",
+            unit="s",
             parameters=shared_parameters,
             denominator=f"{total_frames} scoring-eligible frames",
             quality=quality,

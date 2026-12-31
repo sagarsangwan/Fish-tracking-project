@@ -6,9 +6,14 @@ from pathlib import Path
 import shutil
 from typing import Any
 
+from .behavioral_events import OnlineZoneTransitionTracker, compute_behavioral_events
 from .metrics import MetricParameters, compute_video_metrics
 from .storage import write_csv_atomic, write_json_atomic
-from .visualization import generate_video_figures
+from .visualization import (
+    generate_qc_contact_sheet,
+    generate_video_figures,
+    write_quality_summary_md,
+)
 
 
 ANALYSIS_MODE_PRE_CROPPED = "PRE_CROPPED_VIDEO"
@@ -46,6 +51,14 @@ DEFAULT_PARAMETERS: dict[str, Any] = {
     "max_multi_candidate_rate": 0.25,
     "max_frames": None,
     "trail_seconds": 2.0,
+    "max_trail_gap_seconds": 0.35,
+    "zone_hysteresis_fraction": 0.025,
+    "zone_hysteresis_px": None,
+    "minimum_zone_dwell_seconds": 0.25,
+    "max_transition_gap_seconds": 1.0,
+    "temporal_window_seconds": 30.0,
+    "overlay_divider_color_bgr": [0, 255, 255],
+    "overlay_show_hud": True,
 }
 
 
@@ -60,6 +73,146 @@ def resolve_analysis_mode(parameters: dict[str, Any]) -> str:
     if mode not in SUPPORTED_ANALYSIS_MODES:
         raise ValueError(f"Unsupported analysis_mode: {mode}")
     return mode
+
+
+def _draw_outlined_text(
+    frame: Any,
+    text: str,
+    org: tuple[int, int],
+    font_scale: float,
+    color: tuple[int, int, int],
+    thickness: int,
+) -> None:
+    import cv2
+
+    cv2.putText(
+        frame,
+        text,
+        org,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        (0, 0, 0),
+        thickness + 2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame,
+        text,
+        org,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        color,
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
+def _render_tracking_overlay(
+    frame: Any,
+    *,
+    width: int,
+    height: int,
+    divider_y: int,
+    is_pre_cropped: bool,
+    div_color: tuple[int, int, int],
+    roi_polygon: Any,
+    div_line: Any,
+    trail_segments: list[list[tuple[int, int, float]]],
+    current_timestamp: float,
+    trail_seconds: float,
+    row: dict[str, Any],
+    hud: dict[str, Any],
+    show_hud: bool,
+) -> None:
+    import cv2
+
+    if is_pre_cropped:
+        line_thick = 2 if width < 900 else 3
+        cv2.line(frame, (0, divider_y), (width - 1, divider_y), div_color, line_thick)
+        lbl_scale = max(0.32, min(0.65, width / 1100.0))
+        lbl_thick = 1 if lbl_scale < 0.52 else 2
+        top_label_y = max(22, divider_y - 10)
+        bottom_label_y = min(height - 46 if (show_hud and height >= 160) else height - 10, divider_y + 22)
+        _draw_outlined_text(frame, "TOP ZONE", (10, top_label_y), lbl_scale, div_color, lbl_thick)
+        _draw_outlined_text(frame, "BOTTOM ZONE", (10, bottom_label_y), lbl_scale, div_color, lbl_thick)
+    else:
+        if div_line and len(div_line) == 2:
+            cv2.line(frame, tuple(div_line[0]), tuple(div_line[1]), div_color, 2)
+        else:
+            cv2.line(frame, (0, divider_y), (width - 1, divider_y), div_color, 2)
+        if roi_polygon is not None:
+            cv2.polylines(frame, [roi_polygon], True, (255, 255, 0), 2)
+
+    # Render gap- & jump-aware orange->red recent swimming trail before centroid dot
+    trail_thick = 2 if width < 900 else 3
+    span = max(1e-3, float(trail_seconds))
+    for seg in trail_segments:
+        if len(seg) < 2:
+            continue
+        for idx in range(1, len(seg)):
+            x0, y0, _ = seg[idx - 1]
+            x1, y1, t1 = seg[idx]
+            recency = max(0.0, min(1.0, 1.0 - (current_timestamp - t1) / span))
+            # Orange (0, 165, 255) for older points -> Bright Red (0, 0, 255) for newest point
+            color = (0, int(150 * (1.0 - recency)), 255)
+            cv2.line(frame, (x0, y0), (x1, y1), color, trail_thick, cv2.LINE_AA)
+
+    if row.get("x") is not None and row.get("y") is not None:
+        cx, cy = round(float(row["x"])), round(float(row["y"]))
+        r_outer = 5 if width < 900 else 6
+        cv2.circle(frame, (cx, cy), r_outer + 2, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(frame, (cx, cy), r_outer, (0, 0, 255), -1, cv2.LINE_AA)
+
+    # Top-left detection status indicator
+    det_status = str(row.get("detection_status") or "UNKNOWN")
+    if det_status == "DETECTED":
+        badge_txt = f"DETECTED [{row.get('stable_zone', row.get('zone', ''))}]"
+        badge_col = (120, 255, 120)
+    elif det_status == "MISSING":
+        badge_txt = "MISSING (LOST DETECTION)"
+        badge_col = (80, 160, 255)
+    else:
+        badge_txt = det_status
+        badge_col = (255, 255, 255)
+    badge_scale = max(0.35, min(0.62, width / 1150.0))
+    badge_thick = 1 if badge_scale < 0.52 else 2
+    _draw_outlined_text(frame, badge_txt, (10, 22), badge_scale, badge_col, badge_thick)
+
+    # Adaptive compact translucent bottom HUD (inside cropped frame bounds, zero borders added)
+    if show_hud and height >= 160 and width >= 260:
+        hud_h = max(34, min(48, int(height * 0.135)))
+        y0 = max(0, height - hud_h)
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, y0), (width - 1, height - 1), (15, 20, 28), -1)
+        cv2.addWeighted(overlay, 0.62, frame, 0.38, 0.0, frame)
+
+        ft = f"{hud['first_top_entry_s']:.1f}s" if hud["first_top_entry_s"] is not None else "--"
+        fb = f"{hud['first_bottom_entry_s']:.1f}s" if hud["first_bottom_entry_s"] is not None else "--"
+        line1 = (
+            f"TOP TIME: {hud['top_time_s']:.1f}s | BOTTOM TIME: {hud['bottom_time_s']:.1f}s | "
+            f"TRANSITIONS: {hud['reliable_transitions']} | LOW-MOVE: {hud['low_movement_s']:.1f}s"
+        )
+        line2 = f"FIRST TOP ENTRY: {ft} | FIRST BOTTOM ENTRY: {fb}"
+        # Auto-fit font scale so both lines strictly stay within (width - 16 px)
+        for idx_l, (txt, y_frac, col) in enumerate(
+            ((line1, 0.42, (255, 255, 255)), (line2, 0.84, (0, 255, 255)))
+        ):
+            fs = max(0.30, min(0.50, width / 1450.0))
+            while fs > 0.25:
+                (tw, _), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)
+                if tw <= width - 16:
+                    break
+                fs -= 0.03
+            cv2.putText(
+                frame,
+                txt,
+                (8, min(height - 4, y0 + int(hud_h * y_frac))),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                fs,
+                col,
+                1,
+                cv2.LINE_AA,
+            )
 
 
 class OpenCVVideoProcessor:
@@ -145,8 +298,25 @@ class OpenCVVideoProcessor:
             else expected_frames
         )
 
+        max_jump_px = float(resolved["max_centroid_jump_fraction"]) * math.hypot(width, height)
+        online_tracker = OnlineZoneTransitionTracker(
+            divider_y=divider_y,
+            frame_width=width,
+            frame_height=height,
+            fps=fps,
+            hysteresis_px=resolved.get("zone_hysteresis_px"),
+            hysteresis_fraction=float(resolved["zone_hysteresis_fraction"]),
+            minimum_dwell_seconds=float(resolved["minimum_zone_dwell_seconds"]),
+            max_transition_gap_seconds=float(resolved["max_transition_gap_seconds"]),
+            max_centroid_jump_fraction=float(resolved["max_centroid_jump_fraction"]),
+            implausible_speed_threshold=float(resolved["implausible_speed_threshold"]),
+            low_speed_threshold=float(resolved["low_speed_threshold"]),
+            minimum_bout_seconds=float(resolved["minimum_bout_seconds"]),
+        )
+        div_color = tuple(int(c) for c in resolved.get("overlay_divider_color_bgr", [0, 255, 255]))
+
         records: list[dict[str, Any]] = []
-        trail: list[tuple[int, int]] = []
+        trail_segments: list[list[tuple[int, int, float]]] = []
         previous_valid: tuple[int, float, float] | None = None
         previous_timestamp: float | None = None
         timestamp_source_counts = {"container_position": 0, "fps_fallback": 0}
@@ -196,6 +366,8 @@ class OpenCVVideoProcessor:
                     "contour_area_px": None,
                     "candidate_count": 0,
                     "detection_status": "WARMUP" if frame_number <= int(resolved["warmup_frames"]) else "MISSING",
+                    "stable_zone": "UNKNOWN",
+                    "normalized_depth_percent": None,
                 }
                 if frame_number > int(resolved["warmup_frames"]):
                     contours, _ = cv2.findContours(
@@ -240,10 +412,21 @@ class OpenCVVideoProcessor:
                                         x - previous_valid[1], y - previous_valid[2]
                                     ) / elapsed
                             previous_valid = (frame_number, x, y)
-                            point = (round(x), round(y))
-                            trail.append(point)
-                            maximum_trail = max(1, round(fps * float(resolved["trail_seconds"])))
-                            trail = trail[-maximum_trail:]
+                            point = (round(x), round(y), timestamp)
+                            max_trail_gap = float(resolved["max_trail_gap_seconds"])
+                            if (
+                                trail_segments
+                                and trail_segments[-1]
+                                and (timestamp - trail_segments[-1][-1][2]) <= max_trail_gap
+                                and math.hypot(
+                                    point[0] - trail_segments[-1][-1][0],
+                                    point[1] - trail_segments[-1][-1][1],
+                                )
+                                <= max_jump_px
+                            ):
+                                trail_segments[-1].append(point)
+                            else:
+                                trail_segments.append([point])
                         else:
                             previous_valid = None
                     else:
@@ -251,58 +434,36 @@ class OpenCVVideoProcessor:
                 else:
                     previous_valid = None
 
-                if is_pre_cropped:
-                    cv2.line(
-                        frame,
-                        (0, divider_y),
-                        (width - 1, divider_y),
-                        (0, 255, 0),
-                        2,
-                    )
-                    label_scale = 0.55 if width >= 400 else max(0.3, width / 720.0)
-                    label_thickness = 1 if width < 400 else 2
-                    top_label_y = max(18, divider_y - 10)
-                    bottom_label_y = min(height - 8, divider_y + 22)
-                    cv2.putText(
-                        frame,
-                        "TOP ZONE",
-                        (10, top_label_y),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        label_scale,
-                        (0, 255, 0),
-                        label_thickness,
-                    )
-                    cv2.putText(
-                        frame,
-                        "BOTTOM ZONE",
-                        (10, bottom_label_y),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        label_scale,
-                        (0, 255, 0),
-                        label_thickness,
-                    )
-                else:
-                    div_line = resolved.get("dividing_line_px")
-                    if div_line and len(div_line) == 2:
-                        cv2.line(frame, tuple(div_line[0]), tuple(div_line[1]), (0, 255, 255), 2)
-                    else:
-                        cv2.line(frame, (0, divider_y), (width, divider_y), (0, 255, 255), 2)
-                    if roi_polygon is not None:
-                        cv2.polylines(frame, [roi_polygon], True, (255, 255, 0), 2)
+                cutoff_t = timestamp - float(resolved["trail_seconds"])
+                pruned_segments: list[list[tuple[int, int, float]]] = []
+                for seg in trail_segments:
+                    kept = [pt for pt in seg if pt[2] >= cutoff_t]
+                    if kept:
+                        pruned_segments.append(kept)
+                trail_segments = pruned_segments
 
-                # Draw trajectory trail and fish centroid last so overlays never obscure the fish.
-                for index in range(1, len(trail)):
-                    cv2.line(frame, trail[index - 1], trail[index], (0, 0, 255), 2)
-                if row["x"] is not None:
-                    cv2.circle(frame, (round(row["x"]), round(row["y"])), 5, (0, 255, 0), -1)
-                cv2.putText(
+                step_res = online_tracker.step(
+                    row,
+                    is_scored=(frame_number > int(resolved["warmup_frames"])),
+                )
+                row["stable_zone"] = step_res["stable_zone"]
+                row["normalized_depth_percent"] = step_res["normalized_depth_percent"]
+
+                _render_tracking_overlay(
                     frame,
-                    row["detection_status"],
-                    (15, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.55 if width < 400 else 0.65,
-                    (255, 255, 255),
-                    1 if width < 400 else 2,
+                    width=width,
+                    height=height,
+                    divider_y=divider_y,
+                    is_pre_cropped=is_pre_cropped,
+                    div_color=div_color,
+                    roi_polygon=roi_polygon,
+                    div_line=resolved.get("dividing_line_px"),
+                    trail_segments=trail_segments,
+                    current_timestamp=timestamp,
+                    trail_seconds=float(resolved["trail_seconds"]),
+                    row=row,
+                    hud=step_res["hud"],
+                    show_hud=bool(resolved.get("overlay_show_hud", True)),
                 )
                 writer.write(frame)
                 records.append(row)
@@ -313,6 +474,7 @@ class OpenCVVideoProcessor:
             capture.release()
             writer.release()
 
+        online_tracker.finalize()
         scored_records = records[int(resolved["warmup_frames"]):]
         metric_parameters = MetricParameters(
             low_speed_threshold=float(resolved["low_speed_threshold"]),
@@ -322,6 +484,14 @@ class OpenCVVideoProcessor:
             calibration_pixels_per_unit=resolved["calibration_pixels_per_unit"],
             calibration_unit=str(resolved["calibration_unit"]),
             latency_target_zone=str(resolved["latency_target_zone"]),
+            zone_hysteresis_fraction=float(resolved["zone_hysteresis_fraction"]),
+            zone_hysteresis_px=resolved.get("zone_hysteresis_px"),
+            minimum_zone_dwell_seconds=float(resolved["minimum_zone_dwell_seconds"]),
+            max_transition_gap_seconds=float(resolved["max_transition_gap_seconds"]),
+            max_centroid_jump_fraction=float(resolved["max_centroid_jump_fraction"]),
+            implausible_speed_threshold=float(resolved["implausible_speed_threshold"]),
+            temporal_window_seconds=float(resolved["temporal_window_seconds"]),
+            divider_y_px=float(divider_y),
         )
         metrics = compute_video_metrics(
             scored_records,
@@ -336,6 +506,22 @@ class OpenCVVideoProcessor:
                 "warmup_frames_excluded": int(resolved["warmup_frames"]),
                 "timestamp_policy": "container position with explicit average-fps fallback",
             },
+        )
+        events_payload = compute_behavioral_events(
+            scored_records,
+            fps=fps,
+            frame_width=width,
+            frame_height=height,
+            divider_y=divider_y,
+            hysteresis_px=resolved.get("zone_hysteresis_px"),
+            hysteresis_fraction=float(resolved["zone_hysteresis_fraction"]),
+            minimum_dwell_seconds=float(resolved["minimum_zone_dwell_seconds"]),
+            max_transition_gap_seconds=float(resolved["max_transition_gap_seconds"]),
+            max_centroid_jump_fraction=float(resolved["max_centroid_jump_fraction"]),
+            implausible_speed_threshold=float(resolved["implausible_speed_threshold"]),
+            low_speed_threshold=float(resolved["low_speed_threshold"]),
+            minimum_bout_seconds=float(resolved["minimum_bout_seconds"]),
+            temporal_window_seconds=float(resolved["temporal_window_seconds"]),
         )
         coverage = float(metrics["tracking_detection_coverage"]["value"])
         implausible = sum(
@@ -411,7 +597,7 @@ class OpenCVVideoProcessor:
         for row in records:
             serialized = dict(row)
             serialized["timestamp_seconds"] = f"{float(row['timestamp_seconds']):.9f}"
-            for name in ("x", "y", "speed", "contour_area_px"):
+            for name in ("x", "y", "speed", "contour_area_px", "normalized_depth_percent"):
                 if serialized[name] is not None:
                     serialized[name] = f"{float(serialized[name]):.6f}"
             csv_records.append(serialized)
@@ -426,10 +612,34 @@ class OpenCVVideoProcessor:
             "contour_area_px",
             "candidate_count",
             "detection_status",
+            "stable_zone",
+            "normalized_depth_percent",
         ]
         write_csv_atomic(attempt_dir / "trajectory.csv", csv_records, trajectory_fields)
         write_json_atomic(attempt_dir / "metrics.json", metrics)
         write_json_atomic(attempt_dir / "quality_report.json", quality)
+        write_json_atomic(
+            attempt_dir / "events.json",
+            {
+                "metric_definition_version": events_payload["metric_definition_version"],
+                "parameters": events_payload["parameters"],
+                "first_entries": events_payload["first_entries"],
+                "zone_visit_summary": events_payload["zone_visit_summary"],
+                "freezing_summary": events_payload["freezing_summary"],
+                "freezing_events": events_payload["freezing_events"],
+                "normalized_depth_summary": events_payload["normalized_depth_summary"],
+            },
+        )
+        write_json_atomic(attempt_dir / "zone_visits.json", {"zone_visits": events_payload["zone_visits"]})
+        write_json_atomic(attempt_dir / "temporal_windows.json", {"temporal_windows": events_payload["temporal_windows"]})
+        write_json_atomic(attempt_dir / "qc_details.json", events_payload["qc_details"])
+        write_quality_summary_md(
+            attempt_dir / "quality_summary.md",
+            video_id=attempt_dir.parent.parent.name if attempt_dir.parent.name == "attempts" else input_path.stem,
+            source_name=input_path.name,
+            quality=quality,
+            qc_details=events_payload["qc_details"],
+        )
         metadata = {
             "input_path": str(input_path.resolve()),
             "analysis_mode": analysis_mode,
@@ -447,6 +657,7 @@ class OpenCVVideoProcessor:
             "parameters": resolved,
             "algorithm": "OpenCV MOG2, morphology, largest eligible external contour, moment centroid",
             "opencv_version": cv2.__version__,
+            "metric_definition_version": events_payload["metric_definition_version"],
         }
         write_json_atomic(attempt_dir / "run_metadata.json", metadata)
         figures = generate_video_figures(
@@ -456,12 +667,30 @@ class OpenCVVideoProcessor:
             frame_height=height,
             divider_y=divider_y,
             analysis_mode=analysis_mode,
+            events_payload=events_payload,
+            source_name=input_path.name,
+        )
+        generate_qc_contact_sheet(
+            input_path,
+            attempt_dir / "qc_contact_sheet.png",
+            qc_details=events_payload["qc_details"],
+            quality=quality,
+            frame_width=width,
+            frame_height=height,
+            divider_y=divider_y,
+            source_name=input_path.name,
         )
         artifacts = [
             "tracked_output.mp4",
             "trajectory.csv",
             "metrics.json",
             "quality_report.json",
+            "events.json",
+            "zone_visits.json",
+            "temporal_windows.json",
+            "qc_details.json",
+            "quality_summary.md",
+            "qc_contact_sheet.png",
             "run_metadata.json",
             *figures,
         ]
@@ -512,6 +741,16 @@ class OpenCVVideoProcessor:
             raise ValueError("high_speed_threshold must exceed low_speed_threshold")
         if float(parameters["minimum_bout_seconds"]) <= 0:
             raise ValueError("minimum_bout_seconds must be positive")
+        if float(parameters.get("zone_hysteresis_fraction", 0.025)) < 0:
+            raise ValueError("zone_hysteresis_fraction cannot be negative")
+        if float(parameters.get("minimum_zone_dwell_seconds", 0.25)) < 0:
+            raise ValueError("minimum_zone_dwell_seconds cannot be negative")
+        if float(parameters.get("max_transition_gap_seconds", 1.0)) < 0:
+            raise ValueError("max_transition_gap_seconds cannot be negative")
+        if float(parameters.get("max_trail_gap_seconds", 0.35)) < 0:
+            raise ValueError("max_trail_gap_seconds cannot be negative")
+        if float(parameters.get("temporal_window_seconds", 30.0)) <= 0:
+            raise ValueError("temporal_window_seconds must be positive")
         calibration = parameters.get("calibration_pixels_per_unit")
         if calibration is not None and float(calibration) <= 0:
             raise ValueError("calibration_pixels_per_unit must be positive")
@@ -532,4 +771,146 @@ class OpenCVVideoProcessor:
             or any(not isinstance(point, list) or len(point) != 2 for point in div_line)
         ):
             raise ValueError("dividing_line_px must contain two [x, y] points")
+
+
+def recompute_derived_artifacts_from_csv(
+    attempt_dir: Path,
+    *,
+    video_id: str | None = None,
+    parameter_overrides: dict[str, Any] | None = None,
+    use_source_video_for_qc_sheet: bool = False,
+) -> dict[str, Any]:
+    """Recompute derived behavioral events, metrics, and charts directly from trajectory.csv without decoding video."""
+    import csv
+    import json
+
+    csv_path = attempt_dir / "trajectory.csv"
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"Missing trajectory.csv in {attempt_dir}")
+    meta = json.loads((attempt_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    quality = json.loads((attempt_dir / "quality_report.json").read_text(encoding="utf-8"))
+    resolved = {**DEFAULT_PARAMETERS, **(meta.get("parameters") or {}), **(parameter_overrides or {})}
+    width = int(meta["frame_width_px"])
+    height = int(meta["frame_height_px"])
+    fps = float(meta["fps"])
+    divider_y = int(meta["zone_divider_y_px"])
+    analysis_mode = str(meta.get("analysis_mode") or ANALYSIS_MODE_PRE_CROPPED)
+    warmup = int(quality.get("warmup_frames_excluded", resolved["warmup_frames"]))
+    input_path = Path(meta["input_path"]) if meta.get("input_path") else None
+    source_name = input_path.name if input_path else attempt_dir.name
+
+    records: list[dict[str, Any]] = []
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        for r in csv.DictReader(handle):
+            records.append(
+                {
+                    "frame": int(r["frame"]),
+                    "timestamp_seconds": float(r["timestamp_seconds"]),
+                    "timestamp_source": r.get("timestamp_source", "fps_fallback"),
+                    "x": float(r["x"]) if r.get("x") else None,
+                    "y": float(r["y"]) if r.get("y") else None,
+                    "zone": r.get("zone") or "UNKNOWN",
+                    "speed": float(r["speed"]) if r.get("speed") else None,
+                    "contour_area_px": float(r["contour_area_px"]) if r.get("contour_area_px") else None,
+                    "candidate_count": int(r.get("candidate_count") or 0),
+                    "detection_status": r.get("detection_status", "MISSING"),
+                }
+            )
+
+    scored_records = records[warmup:]
+    metric_parameters = MetricParameters(
+        low_speed_threshold=float(resolved["low_speed_threshold"]),
+        high_speed_threshold=float(resolved["high_speed_threshold"]),
+        minimum_bout_seconds=float(resolved["minimum_bout_seconds"]),
+        exploration_grid_size=int(resolved["exploration_grid_size"]),
+        calibration_pixels_per_unit=resolved.get("calibration_pixels_per_unit"),
+        calibration_unit=str(resolved.get("calibration_unit", "cm")),
+        latency_target_zone=str(resolved.get("latency_target_zone", "TOP")),
+        zone_hysteresis_fraction=float(resolved["zone_hysteresis_fraction"]),
+        zone_hysteresis_px=resolved.get("zone_hysteresis_px"),
+        minimum_zone_dwell_seconds=float(resolved["minimum_zone_dwell_seconds"]),
+        max_transition_gap_seconds=float(resolved["max_transition_gap_seconds"]),
+        max_centroid_jump_fraction=float(resolved["max_centroid_jump_fraction"]),
+        implausible_speed_threshold=float(resolved["implausible_speed_threshold"]),
+        temporal_window_seconds=float(resolved["temporal_window_seconds"]),
+        divider_y_px=float(divider_y),
+    )
+    metrics = compute_video_metrics(
+        scored_records,
+        fps=fps,
+        frame_width=width,
+        frame_height=height,
+        parameters=metric_parameters,
+        context_parameters={
+            "analysis_mode": analysis_mode,
+            "zone_divider_y_px": divider_y,
+            "roi_polygon_px": resolved.get("roi_polygon_px"),
+            "warmup_frames_excluded": warmup,
+            "timestamp_policy": "container position with explicit average-fps fallback",
+        },
+    )
+    events_payload = compute_behavioral_events(
+        scored_records,
+        fps=fps,
+        frame_width=width,
+        frame_height=height,
+        divider_y=divider_y,
+        hysteresis_px=resolved.get("zone_hysteresis_px"),
+        hysteresis_fraction=float(resolved["zone_hysteresis_fraction"]),
+        minimum_dwell_seconds=float(resolved["minimum_zone_dwell_seconds"]),
+        max_transition_gap_seconds=float(resolved["max_transition_gap_seconds"]),
+        max_centroid_jump_fraction=float(resolved["max_centroid_jump_fraction"]),
+        implausible_speed_threshold=float(resolved["implausible_speed_threshold"]),
+        low_speed_threshold=float(resolved["low_speed_threshold"]),
+        minimum_bout_seconds=float(resolved["minimum_bout_seconds"]),
+        temporal_window_seconds=float(resolved["temporal_window_seconds"]),
+    )
+    write_json_atomic(attempt_dir / "metrics.json", metrics)
+    write_json_atomic(
+        attempt_dir / "events.json",
+        {
+            "metric_definition_version": events_payload["metric_definition_version"],
+            "parameters": events_payload["parameters"],
+            "first_entries": events_payload["first_entries"],
+            "zone_visit_summary": events_payload["zone_visit_summary"],
+            "freezing_summary": events_payload["freezing_summary"],
+            "freezing_events": events_payload["freezing_events"],
+            "normalized_depth_summary": events_payload["normalized_depth_summary"],
+        },
+    )
+    write_json_atomic(attempt_dir / "zone_visits.json", {"zone_visits": events_payload["zone_visits"]})
+    write_json_atomic(attempt_dir / "temporal_windows.json", {"temporal_windows": events_payload["temporal_windows"]})
+    write_json_atomic(attempt_dir / "qc_details.json", events_payload["qc_details"])
+    write_quality_summary_md(
+        attempt_dir / "quality_summary.md",
+        video_id=video_id or (attempt_dir.parent.parent.name if attempt_dir.parent.name == "attempts" else source_name),
+        source_name=source_name,
+        quality=quality,
+        qc_details=events_payload["qc_details"],
+    )
+    figures = generate_video_figures(
+        records,
+        attempt_dir,
+        frame_width=width,
+        frame_height=height,
+        divider_y=divider_y,
+        analysis_mode=analysis_mode,
+        events_payload=events_payload,
+        source_name=source_name,
+    )
+    generate_qc_contact_sheet(
+        input_path if use_source_video_for_qc_sheet else None,
+        attempt_dir / "qc_contact_sheet.png",
+        qc_details=events_payload["qc_details"],
+        quality=quality,
+        frame_width=width,
+        frame_height=height,
+        divider_y=divider_y,
+        source_name=source_name,
+    )
+    return {
+        "metrics": metrics,
+        "events_payload": events_payload,
+        "figures": [*figures, "qc_contact_sheet.png"],
+    }
 

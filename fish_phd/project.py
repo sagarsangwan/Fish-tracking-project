@@ -1298,6 +1298,14 @@ class FishPhDProject:
             (("zone_occupancy.png",), "05_Zone_Occupancy.png"),
             (("behavior_dashboard.png",), "06_Behavior_Dashboard.png"),
             (("frame_metrics.csv", "trajectory.csv"), "07_Frame_Metrics.csv"),
+            (("behavior_over_time.png",), "10_Behavior_Over_Time.png"),
+            (("zone_occupancy_timeline.png",), "11_Zone_Occupancy_Timeline.png"),
+            (("freezing_events_timeline.png",), "12_Freezing_Events_Timeline.png"),
+            (("first_zone_entry.png",), "13_First_Zone_Entry.png"),
+            (("freezing_by_zone.png",), "14_Freezing_By_Zone.png"),
+            (("normalized_depth_over_time.png",), "15_Normalized_Depth_Over_Time.png"),
+            (("qc_contact_sheet.png",), "16_QC_Contact_Sheet.png"),
+            (("quality_summary.md",), "17_Quality_Summary.md"),
         ]
 
         for src_candidates, dst_name in file_mapping:
